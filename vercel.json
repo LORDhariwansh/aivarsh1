@@ -1,9 +1,14 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "cleanUrls": true,
+  "functions": {
+    "api/**/*.ts": {
+      "includeFiles": "lib/**"
+    }
+  },
   "rewrites": [
     {
-      "source": "/:path*",
+      "source": "/((?!api(?:/|$)).*)",
       "destination": "/"
     }
   ]
