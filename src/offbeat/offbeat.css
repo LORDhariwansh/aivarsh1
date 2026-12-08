@@ -1,0 +1,247 @@
+/* Scoped styling for OFFBEAT Creative Agency & Studio */
+.offbeat-root {
+  --ink: #000000;
+  --paper: #F0F4F8;
+  --pink: #FF48B0;
+  --blue: #3A4BFF;
+  --yellow: #FFE600;
+  --tape: rgba(232, 226, 184, 0.78);
+
+  --font-heading: 'Archivo', sans-serif;
+  --font-body: 'Libre Franklin', sans-serif;
+  --font-hand: 'Caveat Brush', cursive;
+
+  background-color: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-body);
+  position: relative;
+  min-height: 100vh;
+  width: 100%;
+  overflow-x: hidden;
+}
+
+.offbeat-root ::selection {
+  background: var(--yellow);
+  color: var(--ink);
+}
+
+/* Hard Neo-brutalist Shadows */
+.offbeat-root .shadow-hard {
+  box-shadow: 6px 6px 0px 0px var(--ink);
+}
+.offbeat-root .shadow-hard-sm {
+  box-shadow: 3px 3px 0px 0px var(--ink);
+}
+.offbeat-root .shadow-hard-hover:hover {
+  box-shadow: 8px 8px 0px 0px var(--ink);
+  transform: translate(-2px, -2px);
+}
+.offbeat-root .shadow-hard-active:active {
+  box-shadow: 0px 0px 0px 0px var(--ink);
+  transform: translate(6px, 6px);
+}
+
+/* Halftone Gradients */
+.offbeat-root .halftone-bg {
+  background-image: radial-gradient(var(--ink) 1px, transparent 1.4px);
+  background-size: 6px 6px;
+}
+.offbeat-root .halftone-pink {
+  background-image: radial-gradient(var(--pink) 1px, transparent 1.4px);
+  background-size: 6px 6px;
+}
+.offbeat-root .halftone-blue {
+  background-image: radial-gradient(var(--blue) 1px, transparent 1.4px);
+  background-size: 6px 6px;
+}
+
+.offbeat-root .blend-multiply {
+  mix-blend-mode: multiply;
+}
+
+/* Typography classes */
+.offbeat-root .font-heading {
+  font-family: var(--font-heading);
+  font-variation-settings: 'wdth' 75, 'wght' 900;
+  letter-spacing: -0.02em;
+  line-height: 0.95;
+}
+.offbeat-root .font-heading-ui {
+  font-family: var(--font-heading);
+  font-variation-settings: 'wdth' 100, 'wght' 600;
+  letter-spacing: 0;
+  line-height: 1;
+}
+.offbeat-root .font-body {
+  font-family: var(--font-body);
+}
+.offbeat-root .font-hand {
+  font-family: var(--font-hand);
+}
+
+/* Borders */
+.offbeat-root .border-ink {
+  border-color: var(--ink);
+}
+.offbeat-root .border-3 {
+  border-width: 3px;
+}
+.offbeat-root .border-b-3 {
+  border-bottom-width: 3px;
+}
+.offbeat-root .border-t-3 {
+  border-top-width: 3px;
+}
+.offbeat-root .border-y-3 {
+  border-top-width: 3px;
+  border-bottom-width: 3px;
+}
+.offbeat-root .border-l-3 {
+  border-left-width: 3px;
+}
+.offbeat-root .border-5 {
+  border-width: 5px;
+}
+
+/* Palette background colors */
+.offbeat-root .bg-paper {
+  background-color: var(--paper);
+}
+.offbeat-root .bg-ink {
+  background-color: var(--ink);
+}
+.offbeat-root .bg-pink {
+  background-color: var(--pink);
+}
+.offbeat-root .bg-yellow {
+  background-color: var(--yellow);
+}
+.offbeat-root .bg-blue {
+  background-color: var(--blue);
+}
+
+/* Text colors */
+.offbeat-root .text-paper {
+  color: var(--paper);
+}
+.offbeat-root .text-ink {
+  color: var(--ink);
+}
+.offbeat-root .text-pink {
+  color: var(--pink);
+}
+.offbeat-root .text-yellow {
+  color: var(--yellow);
+}
+.offbeat-root .text-blue {
+  color: var(--blue);
+}
+
+/* Button physical press styles */
+.offbeat-root .btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--pink);
+  color: var(--ink);
+  font-family: var(--font-heading);
+  border-radius: 9999px;
+  border: 3px solid var(--ink);
+  letter-spacing: 0.025em;
+  font-size: 0.875rem;
+  padding: 0.875rem 2rem;
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  cursor: pointer;
+  box-shadow: 6px 6px 0px 0px var(--ink);
+  text-transform: lowercase;
+}
+.offbeat-root .btn-primary::first-letter {
+  text-transform: uppercase;
+}
+.offbeat-root .btn-primary:hover {
+  box-shadow: 8px 8px 0px 0px var(--ink);
+  transform: translate(-2px, -2px);
+}
+.offbeat-root .btn-primary:active {
+  box-shadow: 0px 0px 0px 0px var(--ink);
+  transform: translate(6px, 6px);
+}
+
+.offbeat-root .btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background-color: #ffffff;
+  color: var(--ink);
+  font-family: var(--font-heading);
+  border-radius: 9999px;
+  border: 3px solid var(--ink);
+  letter-spacing: 0.025em;
+  font-size: 0.875rem;
+  padding: 0.875rem 2rem;
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  cursor: pointer;
+  box-shadow: 6px 6px 0px 0px var(--ink);
+  text-transform: lowercase;
+}
+.offbeat-root .btn-secondary::first-letter {
+  text-transform: uppercase;
+}
+.offbeat-root .btn-secondary:hover {
+  box-shadow: 8px 8px 0px 0px var(--ink);
+  transform: translate(-2px, -2px);
+}
+.offbeat-root .btn-secondary:active {
+  box-shadow: 0px 0px 0px 0px var(--ink);
+  transform: translate(6px, 6px);
+}
+
+.offbeat-root .btn-ink {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--ink);
+  color: #ffffff;
+  font-family: var(--font-heading);
+  border-radius: 9999px;
+  border: 3px solid var(--ink);
+  letter-spacing: 0.025em;
+  font-size: 0.875rem;
+  padding: 0.875rem 2rem;
+  transition: all 0.2s;
+  cursor: pointer;
+  text-transform: lowercase;
+}
+.offbeat-root .btn-ink::first-letter {
+  text-transform: uppercase;
+}
+.offbeat-root .btn-ink:hover {
+  background-color: #262626;
+}
+
+/* Animations */
+@keyframes offbeatDropIn {
+  0% {
+    transform: translateY(-30px) scale(1.1) rotate(0deg);
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+.offbeat-root .animate-dropIn {
+  animation: offbeatDropIn 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275) both;
+}
+
+@keyframes offbeatDrawLine {
+  from {
+    stroke-dashoffset: 1000;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+.offbeat-root .animate-draw {
+  stroke-dasharray: 1000;
+  animation: offbeatDrawLine 1.5s ease-out forwards;
+}
