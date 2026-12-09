@@ -23,17 +23,25 @@ const isLocalHost =
   parsedUrl.hostname === 'localhost' ||
   parsedUrl.hostname === '127.0.0.1' ||
   parsedUrl.hostname === '::1';
+const isManagedPooler =
+  parsedUrl.hostname.endsWith('.supabase.com') || parsedUrl.hostname.endsWith('.supabase.co');
 const sslMode = parsedUrl.searchParams.get('sslmode')?.toLowerCase();
+parsedUrl.searchParams.delete('sslmode');
+
+const strictCa =
+  sslMode === 'verify-full' ||
+  sslMode === 'verify-ca' ||
+  (!isManagedPooler && sslMode !== 'no-verify' && sslMode !== 'require');
 
 const pool = new Pool({
-  connectionString: databaseUrl,
+  connectionString: parsedUrl.toString(),
   max: 2,
   idleTimeoutMillis: 10_000,
   connectionTimeoutMillis: 10_000,
   ssl:
     sslMode === 'disable' || (isLocalHost && !sslMode)
       ? false
-      : { rejectUnauthorized: sslMode !== 'no-verify' },
+      : { rejectUnauthorized: strictCa },
 });
 
 async function run() {

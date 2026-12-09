@@ -15,7 +15,7 @@ import {
   EncryptionKeyError,
   SecretDecryptionError,
 } from '../lib/crypto.js';
-import type { PgQueryable } from '../lib/db/pool.js';
+import { resolvePostgresConnectionOptions, type PgQueryable } from '../lib/db/pool.js';
 import { InMemoryRateLimitStore } from '../lib/rateLimit.js';
 import { createSignedOAuthState } from '../lib/security.js';
 import { PostgresBackendPersistence } from '../lib/storage.js';
@@ -470,6 +470,23 @@ test('AES-256-GCM encryption enforces integrity, AAD tenant binding, and 32-byte
     () => encryptSecret(secretToken, 'short_key'),
     EncryptionKeyError
   );
+});
+
+test('resolvePostgresConnectionOptions strips sslmode cleanly and applies safe TLS modes', () => {
+  const local = resolvePostgresConnectionOptions('postgresql://u:p@localhost:5432/db');
+  assert.equal(local.ssl, false);
+
+  const supabasePlain = resolvePostgresConnectionOptions(
+    'postgresql://postgres.ref:pass@aws-1-ap-south-1.pooler.supabase.com:6543/postgres?sslmode=require'
+  );
+  assert.equal(supabasePlain.connectionString.includes('sslmode'), false);
+  assert.deepEqual(supabasePlain.ssl, { rejectUnauthorized: false });
+
+  const strictVerifyFull = resolvePostgresConnectionOptions(
+    'postgresql://postgres.ref:pass@aws-1-ap-south-1.pooler.supabase.com:6543/postgres?sslmode=verify-full'
+  );
+  assert.equal(strictVerifyFull.connectionString.includes('sslmode'), false);
+  assert.deepEqual(strictVerifyFull.ssl, { rejectUnauthorized: true });
 });
 
 test('API health, readiness, and rate limiting enforce headers and fail-closed unconfigured checks', async () => {

@@ -18,20 +18,36 @@ function getPoolRegistry(): Map<string, Pool> {
   return globalThis.__aivarshPgPools;
 }
 
-function resolveSslConfig(databaseUrl: string): false | { rejectUnauthorized: boolean } {
+export function resolvePostgresConnectionOptions(databaseUrl: string): {
+  connectionString: string;
+  ssl: false | { rejectUnauthorized: boolean };
+} {
   const parsed = new URL(databaseUrl);
   const sslMode = parsed.searchParams.get('sslmode')?.toLowerCase();
   const isLocal =
     parsed.hostname === 'localhost' ||
     parsed.hostname === '127.0.0.1' ||
     parsed.hostname === '::1';
+  const isManagedPooler =
+    parsed.hostname.endsWith('.supabase.com') || parsed.hostname.endsWith('.supabase.co');
+
+  // Remove sslmode from URI so pg-connection-string never overrides explicit ssl options or stalls on no-verify
+  parsed.searchParams.delete('sslmode');
 
   if (sslMode === 'disable' || (isLocal && !sslMode)) {
-    return false;
+    return { connectionString: parsed.toString(), ssl: false };
   }
 
+  const strictCa =
+    sslMode === 'verify-full' ||
+    sslMode === 'verify-ca' ||
+    (!isManagedPooler && sslMode !== 'no-verify' && sslMode !== 'require');
+
   return {
-    rejectUnauthorized: sslMode !== 'no-verify',
+    connectionString: parsed.toString(),
+    ssl: {
+      rejectUnauthorized: strictCa,
+    },
   };
 }
 
@@ -47,15 +63,16 @@ export function getPostgresPool(databaseUrl: string): Pool {
     return existing;
   }
 
+  const conn = resolvePostgresConnectionOptions(databaseUrl);
   const pool = new Pool({
-    connectionString: databaseUrl,
+    connectionString: conn.connectionString,
     max: 5,
     idleTimeoutMillis: 10_000,
     connectionTimeoutMillis: 5_000,
     statement_timeout: 8_000,
     query_timeout: 8_000,
     allowExitOnIdle: true,
-    ssl: resolveSslConfig(databaseUrl),
+    ssl: conn.ssl,
   });
 
   pool.on('error', (err) => {
