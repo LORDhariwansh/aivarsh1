@@ -1,11 +1,13 @@
 export type LogLevel = 'info' | 'warn' | 'error' | 'debug';
 
 const SENSITIVE_KEY_PATTERN =
-  /^(.*?(secret|token|password|authorization|cookie|signature|api_?key|database_url|client_secret|code|phone|from|wa_id|profile_?name|email|message_?body|text_?body|contacts).*)$/i;
+  /^(.*?(secret|token|password|authorization|cookie|signature|api_?key|encryption_?key|database_url|client_secret|code|phone|from|wa_id|sender|recipient|profile_?name|email|message_?body|text_?body|inbound_?text|reply_?text|prompt|system_?instruction|contacts).*)$/i;
 
 const TOKEN_VALUE_PATTERNS = [
   /Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi,
   /EA[A-Za-z0-9]{16,}/g,
+  /AIza[0-9A-Za-z\-_]{20,}/g,
+  /postgres(?:ql)?:\/\/[^\s'"]+/gi,
   /([?&](?:code|access_token|client_secret|hub\.verify_token)=)[^&\s]+/gi,
 ];
 

@@ -8,6 +8,7 @@ import { PrivacyPolicy } from './pages/PrivacyPolicy';
 import { TermsPage } from './pages/TermsPage';
 import { SupportPage } from './pages/SupportPage';
 import { DataDeletionPage } from './pages/DataDeletionPage';
+import { WhatsAppConnectPage } from './pages/WhatsAppConnectPage';
 import { OffbeatPage } from './offbeat/OffbeatPage';
 import { ErrorBoundary } from './ErrorBoundary';
 import { BrandTransitionProvider } from './context/BrandTransitionContext';
@@ -75,6 +76,14 @@ function App() {
                 element={
                   <MainLayout>
                     <DataDeletionPage />
+                  </MainLayout>
+                }
+              />
+              <Route
+                path="/whatsapp-connect"
+                element={
+                  <MainLayout>
+                    <WhatsAppConnectPage />
                   </MainLayout>
                 }
               />

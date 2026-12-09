@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { redactString } from '../logger.js';
+import { isRetryableHttpStatus, RetryableUpstreamError, withTransientRetry } from '../retry.js';
 
 export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
@@ -139,6 +140,157 @@ export async function exchangeOAuthCodeForToken(
   };
 }
 
+export interface SendWhatsAppTextParams {
+  phoneNumberId: string;
+  accessToken: string;
+  graphApiVersion: string;
+  to: string;
+  body: string;
+  replyToMessageId?: string;
+  timeoutMs?: number;
+  maxRetries?: number;
+  fetchImpl?: FetchLike;
+}
+
+export interface SendWhatsAppTextResult {
+  outboundMessageId: string;
+  latencyMs: number;
+}
+
+export class MetaWhatsAppSendError extends Error {
+  public readonly statusCode: number;
+  public readonly errorCode: string;
+
+  constructor(message: string, statusCode = 502, errorCode = 'WHATSAPP_SEND_FAILED') {
+    super(message);
+    this.name = 'MetaWhatsAppSendError';
+    this.statusCode = statusCode;
+    this.errorCode = errorCode;
+  }
+}
+
+/**
+ * Dispatches an outbound WhatsApp text reply via Meta Graph API using the tenant's decrypted
+ * access token (Bearer header) with bounded timeout and retry on transient 429/5xx failures.
+ */
+export async function sendWhatsAppTextMessage(
+  params: SendWhatsAppTextParams
+): Promise<SendWhatsAppTextResult> {
+  const fetchFn = params.fetchImpl ?? fetch;
+  const startedAt = Date.now();
+  const timeoutMs = params.timeoutMs ?? 5_000;
+  const maxAttempts = Math.max(1, (params.maxRetries ?? 1) + 1);
+  const endpoint = `https://graph.facebook.com/${params.graphApiVersion}/${encodeURIComponent(
+    params.phoneNumberId
+  )}/messages`;
+
+  const payload = {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: params.to,
+    ...(params.replyToMessageId ? { context: { message_id: params.replyToMessageId } } : {}),
+    type: 'text',
+    text: {
+      preview_url: false,
+      body: params.body.slice(0, 4096),
+    },
+  };
+
+  try {
+    const outboundMessageId = await withTransientRetry(
+      async () => {
+        let response: Response;
+        try {
+          response = await fetchFn(endpoint, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${params.accessToken}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+        } catch (err) {
+          const safeMsg = err instanceof Error ? redactString(err.message) : 'Network failure';
+          throw new RetryableUpstreamError(`Meta send request failed: ${safeMsg}`);
+        }
+
+        let bodyJson: Record<string, unknown> | null = null;
+        try {
+          bodyJson = (await response.json()) as Record<string, unknown>;
+        } catch {
+          if (isRetryableHttpStatus(response.status)) {
+            throw new RetryableUpstreamError(
+              `Meta send returned retryable HTTP ${response.status} with invalid JSON`,
+              response.status
+            );
+          }
+          throw new MetaWhatsAppSendError(
+            `Meta WhatsApp API returned HTTP ${response.status}`,
+            response.status,
+            'META_INVALID_JSON'
+          );
+        }
+
+        if (!response.ok) {
+          const metaErr =
+            bodyJson && typeof bodyJson.error === 'object' && bodyJson.error !== null
+              ? (bodyJson.error as Record<string, unknown>)
+              : undefined;
+          const metaCode =
+            typeof metaErr?.code === 'number' ? `META_${metaErr.code}` : `META_HTTP_${response.status}`;
+
+          if (isRetryableHttpStatus(response.status)) {
+            throw new RetryableUpstreamError(
+              `Meta WhatsApp API temporary failure HTTP ${response.status}`,
+              response.status
+            );
+          }
+
+          throw new MetaWhatsAppSendError(
+            `Meta WhatsApp API rejected outbound message with HTTP ${response.status}`,
+            response.status,
+            metaCode
+          );
+        }
+
+        const messagesArr = Array.isArray(bodyJson?.messages) ? bodyJson.messages : [];
+        const firstMsg = isRecord(messagesArr[0]) ? messagesArr[0] : undefined;
+        const msgId = firstMsg && typeof firstMsg.id === 'string' ? firstMsg.id : undefined;
+
+        if (!msgId) {
+          throw new MetaWhatsAppSendError(
+            'Meta WhatsApp API response did not include an outbound message id',
+            502,
+            'META_MISSING_MESSAGE_ID'
+          );
+        }
+
+        return msgId;
+      },
+      {
+        maxAttempts,
+        baseDelayMs: 150,
+        maxDelayMs: 600,
+        shouldRetry: (err) => err instanceof RetryableUpstreamError,
+      }
+    );
+
+    return {
+      outboundMessageId,
+      latencyMs: Date.now() - startedAt,
+    };
+  } catch (err) {
+    if (err instanceof MetaWhatsAppSendError) {
+      throw err;
+    }
+    const status = err instanceof RetryableUpstreamError ? err.statusCode ?? 502 : 502;
+    const safeMsg = err instanceof Error ? redactString(err.message) : 'WhatsApp send failed';
+    throw new MetaWhatsAppSendError(safeMsg, status, 'WHATSAPP_SEND_TIMEOUT_OR_NETWORK');
+  }
+}
+
 export interface ParsedIncomingMessageEvent {
   kind: 'message';
   eventKey: string;
@@ -147,6 +299,10 @@ export interface ParsedIncomingMessageEvent {
   messageId: string;
   messageType: string;
   timestamp?: string;
+  // Sensitive PII / message content held strictly in-memory for processing; NEVER log directly
+  from?: string;
+  textBody?: string;
+  mediaMimeType?: string;
 }
 
 export interface ParsedStatusEvent {
@@ -165,6 +321,7 @@ export interface ParsedUnsupportedEvent {
   eventKey: string;
   objectType: string;
   field?: string;
+  wabaId?: string;
 }
 
 export type NormalizedWebhookEvent =
@@ -240,6 +397,7 @@ export function parseWhatsAppWebhookPayload(payload: unknown): ParsedWebhookBatc
           eventKey: `unsupported_field:${wabaId ?? 'unknown'}:${field ?? 'unknown'}:${hashObjectDeterministic(change)}`,
           objectType,
           field,
+          wabaId,
         });
         continue;
       }
@@ -257,14 +415,34 @@ export function parseWhatsAppWebhookPayload(payload: unknown): ParsedWebhookBatc
         for (const msg of valueObj.messages) {
           if (!isRecord(msg) || typeof msg.id !== 'string' || msg.id.length === 0) continue;
           matchedMessagesOrStatuses = true;
+          const messageType = typeof msg.type === 'string' ? msg.type : 'unknown';
+          const from = typeof msg.from === 'string' && msg.from.length > 0 ? msg.from : undefined;
+
+          let textBody: string | undefined;
+          if (messageType === 'text' && isRecord(msg.text) && typeof msg.text.body === 'string') {
+            textBody = msg.text.body;
+          }
+
+          let mediaMimeType: string | undefined;
+          if (
+            (messageType === 'image' || messageType === 'audio' || messageType === 'document') &&
+            isRecord(msg[messageType]) &&
+            typeof msg[messageType].mime_type === 'string'
+          ) {
+            mediaMimeType = msg[messageType].mime_type;
+          }
+
           events.push({
             kind: 'message',
             eventKey: `wa_msg:${msg.id}`,
             wabaId,
             phoneNumberId,
             messageId: msg.id,
-            messageType: typeof msg.type === 'string' ? msg.type : 'unknown',
+            messageType,
             timestamp: typeof msg.timestamp === 'string' ? msg.timestamp : undefined,
+            from,
+            textBody,
+            mediaMimeType,
           });
         }
       }
@@ -306,6 +484,7 @@ export function parseWhatsAppWebhookPayload(payload: unknown): ParsedWebhookBatc
           eventKey: `wa_other:${wabaId ?? 'unknown'}:${hashObjectDeterministic(valueObj)}`,
           objectType,
           field,
+          wabaId,
         });
       }
     }

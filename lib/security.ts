@@ -4,6 +4,8 @@ import type { OAuthStateStore } from './storage.js';
 export const MAX_WEBHOOK_BODY_BYTES = 256 * 1024; // 256 KB
 const DEFAULT_OAUTH_STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_CLOCK_SKEW_MS = 60 * 1000;
+const TENANT_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+const META_NUMERIC_ID_REGEX = /^[0-9]{4,32}$/;
 
 export class PayloadTooLargeError extends Error {
   constructor(message = 'Request payload exceeds maximum allowed size') {
@@ -37,14 +39,13 @@ export function getCorsHeaders(
   return {
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Methods': allowedMethods.join(', '),
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Hub-Signature-256',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Hub-Signature-256, X-Request-Id',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
   };
 }
 
 export function timingSafeEqualString(a: string, b: string): boolean {
-  // Compare fixed-size SHA-256 digests so lengths are never leaked via timing
   const digestA = createHash('sha256').update(a, 'utf8').digest();
   const digestB = createHash('sha256').update(b, 'utf8').digest();
   return timingSafeEqual(digestA, digestB);
@@ -78,25 +79,68 @@ export function verifyMetaWebhookSignature(
   return timingSafeEqual(receivedBuf, expectedBuf);
 }
 
+export function verifyWorkerBearerToken(
+  authorizationHeader: string | null,
+  expectedSecret: string
+): boolean {
+  if (!authorizationHeader || !expectedSecret) {
+    return false;
+  }
+  const match = /^Bearer\s+(.+)$/i.exec(authorizationHeader.trim());
+  if (!match?.[1]) {
+    return false;
+  }
+  return timingSafeEqualString(match[1].trim(), expectedSecret);
+}
+
+export function isValidTenantId(value: string): boolean {
+  return TENANT_ID_REGEX.test(value);
+}
+
+export function isValidMetaNumericId(value: string): boolean {
+  return META_NUMERIC_ID_REGEX.test(value);
+}
+
 export interface SignedOAuthStatePayload {
   nonce: string;
   iat: number;
   exp: number;
-  tenantId?: string;
+  tenantId: string;
+  wabaId?: string;
+  phoneNumberId?: string;
 }
 
 export function createSignedOAuthState(
   secret: string,
-  options: { ttlMs?: number; tenantId?: string; nowMs?: number } = {}
+  options: {
+    ttlMs?: number;
+    tenantId?: string;
+    wabaId?: string;
+    phoneNumberId?: string;
+    nowMs?: number;
+  } = {}
 ): string {
   const now = options.nowMs ?? Date.now();
   const ttlMs = options.ttlMs ?? DEFAULT_OAUTH_STATE_TTL_MS;
+  const tenantId = options.tenantId?.trim() || 'default';
+
+  if (!isValidTenantId(tenantId)) {
+    throw new Error('Invalid tenant identifier for OAuth state');
+  }
+
+  const wabaId = options.wabaId?.trim();
+  const phoneNumberId = options.phoneNumberId?.trim();
+  if ((wabaId && !isValidMetaNumericId(wabaId)) || (phoneNumberId && !isValidMetaNumericId(phoneNumberId))) {
+    throw new Error('Invalid Meta numeric identifier for OAuth state');
+  }
 
   const payload: SignedOAuthStatePayload = {
     nonce: randomBytes(16).toString('hex'),
     iat: now,
     exp: now + ttlMs,
-    ...(options.tenantId ? { tenantId: options.tenantId } : {}),
+    tenantId,
+    ...(wabaId ? { wabaId } : {}),
+    ...(phoneNumberId ? { phoneNumberId } : {}),
   };
 
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -116,6 +160,7 @@ export async function verifyOAuthState(
   options: {
     nowMs?: number;
     expectedCookieState?: string | null;
+    requireCookieBinding?: boolean;
     stateStore?: OAuthStateStore;
   } = {}
 ): Promise<OAuthStateValidationResult> {
@@ -123,7 +168,15 @@ export async function verifyOAuthState(
     return { valid: false, reason: 'missing_or_oversized_state' };
   }
 
-  if (options.expectedCookieState !== undefined) {
+  const requireCookie = options.requireCookieBinding ?? true;
+  if (requireCookie) {
+    if (!options.expectedCookieState) {
+      return { valid: false, reason: 'missing_state_cookie' };
+    }
+    if (!timingSafeEqualString(stateToken, options.expectedCookieState)) {
+      return { valid: false, reason: 'state_cookie_mismatch' };
+    }
+  } else if (options.expectedCookieState !== undefined) {
     if (!options.expectedCookieState || !timingSafeEqualString(stateToken, options.expectedCookieState)) {
       return { valid: false, reason: 'state_cookie_mismatch' };
     }
@@ -144,19 +197,26 @@ export async function verifyOAuthState(
     return { valid: false, reason: 'invalid_state_signature' };
   }
 
-  let parsed: SignedOAuthStatePayload;
+  let parsed: Partial<SignedOAuthStatePayload>;
   try {
     const rawJson = Buffer.from(payloadB64, 'base64url').toString('utf8');
-    parsed = JSON.parse(rawJson) as SignedOAuthStatePayload;
+    parsed = JSON.parse(rawJson) as Partial<SignedOAuthStatePayload>;
   } catch {
     return { valid: false, reason: 'invalid_state_payload' };
   }
 
+  const tenantId = typeof parsed.tenantId === 'string' && parsed.tenantId.length > 0
+    ? parsed.tenantId
+    : 'default';
+
   if (
     typeof parsed.nonce !== 'string' ||
-    parsed.nonce.length < 16 ||
+    !/^[0-9a-f]{32,128}$/i.test(parsed.nonce) ||
     typeof parsed.iat !== 'number' ||
-    typeof parsed.exp !== 'number'
+    !Number.isFinite(parsed.iat) ||
+    typeof parsed.exp !== 'number' ||
+    !Number.isFinite(parsed.exp) ||
+    !isValidTenantId(tenantId)
   ) {
     return { valid: false, reason: 'incomplete_state_claims' };
   }
@@ -171,27 +231,47 @@ export async function verifyOAuthState(
   }
 
   if (options.stateStore) {
-    const accepted = await options.stateStore.consumeNonce(parsed.nonce, parsed.exp);
+    const accepted = await options.stateStore.consumeNonce(parsed.nonce, parsed.exp, tenantId);
     if (!accepted) {
       return { valid: false, reason: 'state_replayed' };
     }
   }
 
-  return { valid: true, payload: parsed };
+  return {
+    valid: true,
+    payload: {
+      nonce: parsed.nonce,
+      iat: parsed.iat,
+      exp: parsed.exp,
+      tenantId,
+      ...(typeof parsed.wabaId === 'string' && isValidMetaNumericId(parsed.wabaId)
+        ? { wabaId: parsed.wabaId }
+        : {}),
+      ...(typeof parsed.phoneNumberId === 'string' && isValidMetaNumericId(parsed.phoneNumberId)
+        ? { phoneNumberId: parsed.phoneNumberId }
+        : {}),
+    },
+  };
 }
 
 export const OAUTH_STATE_COOKIE_NAME = 'aivarsh_oauth_state';
 const OAUTH_STATE_COOKIE_PATH = '/api/v1/whatsapp-ai/oauth';
+const MAX_COOKIE_HEADER_LENGTH = 8192;
 
 export function parseCookieValue(cookieHeader: string | null, cookieName: string): string | null {
-  if (!cookieHeader) return null;
+  if (!cookieHeader || cookieHeader.length > MAX_COOKIE_HEADER_LENGTH) {
+    return null;
+  }
+
   for (const part of cookieHeader.split(';')) {
     const eqIndex = part.indexOf('=');
-    if (eqIndex === -1) continue;
+    if (eqIndex <= 0) continue;
     const key = part.slice(0, eqIndex).trim();
     if (key === cookieName) {
+      const rawVal = part.slice(eqIndex + 1).trim();
+      if (!rawVal) return null;
       try {
-        return decodeURIComponent(part.slice(eqIndex + 1).trim());
+        return decodeURIComponent(rawVal);
       } catch {
         return null;
       }

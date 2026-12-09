@@ -1,201 +1,188 @@
-# AI VARSH Backend Setup & Production Readiness Guide
+# AI VARSH Backend Architecture, Security & Production Readiness Guide
 
-Production REST backend for **AI VARSH** (`https://api.aivarsh.in`) built with **Node.js + TypeScript** on **Vercel Serverless Functions** inside the existing Vite + React repository, integrated with the **Meta WhatsApp Cloud API**.
+Production REST backend for **AI VARSH** (`https://api.aivarsh.in`) built with **Node.js + TypeScript (Native ESM)** on **Vercel Serverless Functions** inside the existing Vite + React repository, backed by **PostgreSQL** (`pg`), **AES-256-GCM** encrypted token persistence, **Meta WhatsApp Cloud API**, and **Google Gemini** (`@google/genai`).
 
 ---
 
-## 1. Backend Architecture
+## 1. Architecture Overview
 
-- **Runtime:** Node.js (Vercel supported runtime, Web Standard `Request`/`Response` exports via `export default { async fetch(request) }`).
-- **Module System:** Native ESM (`"type": "module"` in `package.json`, `module: "nodenext"` in `tsconfig.api.json`, explicit `.js` relative import extensions).
+- **Runtime & Module System:**
+  - Node.js Serverless Functions using Web Standard `Request` / `Response` (`export default { async fetch(request) }`).
+  - Native ESM (`"type": "module"`, `tsconfig.api.json` with `module: "nodenext"`, explicit `.js` relative import specifiers).
 - **Routing Separation (`vercel.json`):**
-  - `/api/*` requests are served directly by Vercel Serverless Functions under `api/`.
-  - Frontend SPA routes (`/`, `/privacy`, `/terms`, `/support`, `/data-deletion`, `/offbeat`) are preserved cleanly via `"cleanUrls": true` and negative-lookahead SPA rewrite `"/((?!api(?:/|$)).*)" -> "/"`.
-- **Security Controls (`lib/security.ts`, `lib/http.ts`, `lib/logger.ts`):**
-  - Strict CORS origin allowlist (`FRONTEND_URL` + explicitly configured `ALLOWED_ORIGINS`).
-  - HTTP method enforcement returning `405 Method Not Allowed` with `Allow` header.
-  - Security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Strict-Transport-Security`, `Content-Security-Policy`, `Cache-Control: no-store`, `X-Request-Id`).
-  - Raw request body byte-limit enforcement (`256 KB`) + HMAC SHA-256 verification (`X-Hub-Signature-256`) using `crypto.timingSafeEqual`.
-  - HMAC-signed, time-limited, single-use OAuth CSRF state validation.
-  - Structured JSON logging with recursive secret and PII redaction (`access_token`, `client_secret`, `code`, phone numbers, message contents).
-
----
-
-## 2. Folder Structure
+  - `/api/*` requests are routed directly to Vercel Serverless Functions under `api/`.
+  - Frontend SPA routes (`/`, `/privacy`, `/terms`, `/support`, `/data-deletion`, `/whatsapp-connect`, `/offbeat`) are preserved cleanly via `"cleanUrls": true` and `"/((?!api(?:/|$)).*)" -> "/"`.
+  - `"functions": { "api/**/*.ts": { "includeFiles": "lib/**" } }` ensures all backend libraries are bundled reliably.
+- **Directory Layout:**
 
 ```text
 api/
-├── health.ts                          # GET /api/health
+├── health.ts                          # GET /api/health (liveness)
+├── ready.ts                           # GET /api/ready (DB, crypto, Meta, Gemini readiness)
 └── v1/
     └── whatsapp-ai/
         ├── oauth/
-        │   ├── start.ts               # GET /api/v1/whatsapp-ai/oauth/start (redirects to Meta)
+        │   ├── start.ts               # GET /api/v1/whatsapp-ai/oauth/start
         │   └── callback.ts            # GET /api/v1/whatsapp-ai/oauth/callback
-        └── webhook.ts                 # GET (verify) & POST (events) /api/v1/whatsapp-ai/webhook
+        ├── webhook.ts                 # GET (verify) & POST (events + AI dispatch)
+        └── worker.ts                  # POST /api/v1/whatsapp-ai/worker (async queue endpoint)
+
+db/
+└── migrations/
+    └── 001_init.sql                   # PostgreSQL schema, indexes, constraints & RLS policies
 
 lib/
-├── config.ts                          # Per-endpoint env var validation
-├── http.ts                            # Response helpers, security headers, strict CORS
-├── logger.ts                          # Structured JSON logger with secret & PII redaction
-├── security.ts                        # HMAC-SHA256 verification, OAuth CSRF state, raw body limiter
-├── storage.ts                         # TokenPersistenceAdapter & IdempotencyStore interfaces
-└── meta/
-    └── whatsapp.ts                    # Meta OAuth token exchange & WhatsApp webhook parser
+├── ai/
+│   └── gemini.ts                      # Server-side @google/genai client (timeouts + retries)
+├── db/
+│   └── pool.ts                        # Serverless-safe singleton pg.Pool (SSL + idle eviction)
+├── meta/
+│   └── whatsapp.ts                    # OAuth exchange, Graph API text sender & payload parser
+├── whatsapp/
+│   ├── processor.ts                   # Modular handler registry (text active; media stubs ready)
+│   └── queue.ts                       # Queue adapter (external webhook worker or bounded inline)
+├── config.ts                          # Strict fail-closed config & key validators
+├── crypto.ts                          # AES-256-GCM encryption/decryption with tenant AAD + PII hashing
+├── http.ts                            # Security headers, strict CORS, rate limiting, response helpers
+├── logger.ts                          # Structured JSON logger with secret & patient PII redaction
+├── rateLimit.ts                       # Per-IP sliding bucket limiter (429 + Retry-After)
+├── retry.ts                           # Bounded exponential backoff with jitter
+├── security.ts                        # Webhook HMAC verification, mandatory OAuth CSRF cookie/state checks
+└── storage.ts                         # PostgreSQL persistence implementation (no silent prod fallback)
+
+scripts/
+├── run-api-tests.mjs                  # Compiles & runs Node test suite
+└── run-migrations.mjs                 # Idempotent transactional SQL migration runner
 
 tests/
-└── api.test.ts                        # Automated unit/integration tests with mocked Meta APIs
-
-.env.example                           # Environment variable template (no real credentials)
-tsconfig.api.json                      # Strict TypeScript config for api/, lib/, tests/
-tsconfig.api.test.json                 # Test build config
-scripts/run-api-tests.mjs              # Node test runner script
-vercel.json                            # Vercel SPA rewrites excluding /api/* + lib/** bundling
+└── api.test.ts                        # Full security, DB, OAuth, webhook, Gemini & tenant tests
 ```
 
 ---
 
-## 3. In-Memory Limitations & PostgreSQL Persistence Implementation Plan
+## 2. Database Setup & Migrations (`PostgreSQL`)
 
-### Current In-Memory Limitations
-`lib/storage.ts` intentionally refuses to store permanent OAuth tokens in memory or `/tmp`, while `InMemoryIdempotencyStore` provides single-instance TTL caching for development and tests only:
-1. **No cross-instance state sharing:** Concurrent or cold-started Vercel serverless containers do not share warm process memory, so a duplicate Meta webhook or replayed OAuth `state` hitting a fresh container cannot be detected across instances.
-2. **Volatile across deployments & recycles:** All cached OAuth nonces and webhook event keys clear on container teardown.
-3. **Bounded cache (`MAX_LOCAL_CACHE_ENTRIES = 2000`):** Traffic spikes above 2,000 events evict older entries early.
-4. **No durable queue/retry store:** Webhook `POST` currently stops after signature verification, normalization, and honest `verified_and_acknowledged_only` responses (`messagesProcessed: false`, `repliesDispatched: false`).
+### Required Tables (`db/migrations/001_init.sql`)
+1. `tenants` — Tenant registry, activation status, `ai_enabled`, per-tenant `ai_system_instruction` and `ai_model`.
+2. `whatsapp_integrations` — Encrypted Meta OAuth tokens (`access_token_ciphertext`, `token_iv`, `token_auth_tag`, `token_key_version`), expiration, and unique partial index on active `phone_number_id` for strict 1:1 tenant routing.
+3. `oauth_states` — Durable single-use OAuth CSRF state `nonce` records with expiration and atomic `consumed_at` locking.
+4. `webhook_events` — Durable Meta webhook audit log with `UNIQUE (provider, event_key)` enforcing idempotent duplicate rejection across all serverless instances.
+5. `message_logs` — Tracks inbound/outbound message AI latency, Meta `outbound_message_id`, delivery status updates (`outbound_delivery_status`), and enforces `UNIQUE (tenant_id, inbound_message_id)` to prevent duplicate replies.
 
-### PostgreSQL (Supabase) Persistence Implementation Plan
-Before onboarding production clinic or business tenants:
+### Token Encryption at Rest (`lib/crypto.ts`)
+- Tokens are encrypted with **AES-256-GCM** using a dedicated 32-byte `TOKEN_ENCRYPTION_KEY`, unique random 96-bit IV per write, and **Additional Authenticated Data (`AAD`)** bound to `meta_whatsapp:<tenantId>`.
+- Tampered ciphertext or cross-tenant ciphertext copying fails authentication (`SecretDecryptionError`).
+- Patient `wa_id` / phone numbers are hashed via `hashPiiIdentifier` before storing `recipient_hash` in `message_logs`.
 
-1. **Provision PostgreSQL via `DATABASE_URL` + Encryption Key (`TOKEN_ENCRYPTION_KEY`)**
-   - Create core tables:
-     - `tenants (id uuid PK, name text, status text, created_at timestamptz)`
-     - `oauth_states (nonce text PK, tenant_id text, expires_at timestamptz, consumed_at timestamptz)`
-     - `whatsapp_integrations (id uuid PK, tenant_id text, waba_id text, phone_number_id text, access_token_ciphertext text, token_iv text, token_auth_tag text, key_version int, expires_at timestamptz, status text, updated_at timestamptz)`
-     - `webhook_events (id uuid PK, provider text, event_key text, object_type text, waba_id text, phone_number_id text, payload_json jsonb, status text, attempts int, next_retry_at timestamptz, created_at timestamptz, processed_at timestamptz, UNIQUE (provider, event_key))`
-2. **Replace Storage Adapters in `lib/storage.ts`:**
-   - Implement `PostgresTokenPersistenceAdapter` encrypting `accessToken` with AES-256-GCM before `INSERT ... ON CONFLICT DO UPDATE`.
-   - Implement `PostgresOAuthStateStore` using atomic `UPDATE oauth_states SET consumed_at = now() WHERE nonce = $1 AND consumed_at IS NULL AND expires_at > now() RETURNING nonce`.
-   - Implement `PostgresIdempotencyStore` using `INSERT INTO webhook_events (...) ON CONFLICT (provider, event_key) DO NOTHING RETURNING id`.
-3. **Optional Upstash Redis Layer:** Add Redis if sub-5ms rate limiting and high-volume webhook deduplication are needed ahead of Postgres writes.
+### Serverless Connection Handling (`lib/db/pool.ts`)
+- Reuses a single `pg.Pool` per connection string across warm invocations (`max: 5`, `idleTimeoutMillis: 10000`, `connectionTimeoutMillis: 5000`, `allowExitOnIdle: true`).
+- Uses unnamed parameterized queries compatible with PgBouncer / Supabase transaction pooling.
+- **No insecure silent fallback:** Production handlers fail closed with HTTP `503` if `DATABASE_URL` or `TOKEN_ENCRYPTION_KEY` is missing.
 
----
-
-## 4. Local Installation
-
-Install existing workspace dependencies (no new runtime server frameworks are required):
+### Running Database Migrations
+Provide `DATABASE_URL` in your shell or `.env.local`, then run:
 
 ```bash
-npm install
-```
+# Using exported environment variable:
+DATABASE_URL="postgresql://..." npm run db:migrate
 
-Typecheck, run automated backend tests, lint, and verify frontend production build locally:
-
-```bash
-npm run check:api
-npm run test:api
-npm run lint
-npm run build
+# Or loading local env file (Node 20.6+):
+node --env-file=.env.local scripts/run-migrations.mjs
 ```
 
 ---
 
-## 5. Environment Variable Configuration
+## 3. Environment Variables Configuration
 
-Copy `.env.example` to `.env.local` for local testing only (**never commit `.env` or `.env.local`**):
+Copy `.env.example` to `.env.local` for local verification (**never commit `.env` or `.env.local`**):
 
-| Variable | Mandatory For | Description |
+| Variable | Required For | Notes |
 | :--- | :--- | :--- |
-| `FRONTEND_URL` | All endpoints | Approved primary CORS origin (default `https://www.aivarsh.in`). |
-| `ALLOWED_ORIGINS` | Optional (All) | Comma-separated additional approved dev origins (e.g. `http://localhost:5173`). |
 | `META_APP_ID` | OAuth Start & Callback | Meta Developer App ID. |
-| `META_APP_SECRET` | OAuth & Webhook POST | Meta App Secret used for OAuth code exchange and `X-Hub-Signature-256` HMAC validation. |
-| `META_REDIRECT_URI` | OAuth Start & Callback | Exact redirect URI registered in Meta (`https://api.aivarsh.in/api/v1/whatsapp-ai/oauth/callback`). |
-| `META_GRAPH_API_VERSION` | OAuth Start & Callback | Meta Graph API version format `vXX.X` (e.g. `v21.0`). |
-| `META_OAUTH_CONFIG_ID` | Optional (OAuth Start) | Embedded Signup `config_id` when using Facebook Login for Business configuration IDs. |
-| `OAUTH_STATE_SECRET` | Optional (OAuth) | Dedicated HMAC secret for signing OAuth `state` (falls back to `META_APP_SECRET`). |
-| `META_WEBHOOK_VERIFY_TOKEN` | Webhook GET | Secret verification token entered in Meta Webhooks settings. |
-| `META_ACCESS_TOKEN` | Optional (Outbound) | Server-side Meta token if outbound Graph API calls are later added. |
-| `DATABASE_URL` | Optional (Persistence) | PostgreSQL / Supabase connection URL when persistence adapter is wired. |
-
-**Separation of Environments:**
-- Add production values **only** in **Vercel Dashboard -> Project Settings -> Environment Variables** scoped to **Production**.
-- Use separate Meta Test App / Sandbox credentials scoped strictly to **Preview / Development**.
+| `META_APP_SECRET` | OAuth & Webhook `POST` | Meta App Secret (`X-Hub-Signature-256` HMAC & code exchange). |
+| `META_GRAPH_API_VERSION` | OAuth & WhatsApp Send | Format `vXX.X` (e.g., `v21.0`). |
+| `META_REDIRECT_URI` | OAuth Start & Callback | Default: `https://api.aivarsh.in/api/v1/whatsapp-ai/oauth/callback` (HTTPS enforced in prod). |
+| `META_WEBHOOK_VERIFY_TOKEN` | Webhook `GET` | Random secret matching Meta App Dashboard Verify Token. |
+| `META_OAUTH_CONFIG_ID` | Optional (OAuth Start) | Embedded Signup `config_id` when using Facebook Login for Business. |
+| `OAUTH_STATE_SECRET` | OAuth Start & Callback | **Mandatory dedicated secret** (`>= 16` chars, must differ from `META_APP_SECRET`). |
+| `TOKEN_ENCRYPTION_KEY` | OAuth & Webhook `POST` | **Mandatory 32-byte key** (`64` hex chars or 32-byte base64) for AES-256-GCM. |
+| `DATABASE_URL` | OAuth, Webhook, Ready | PostgreSQL connection URL (`postgres://` or `postgresql://`). |
+| `GEMINI_API_KEY` | AI Replies | Server-side Google Gemini API key (`@google/genai`). |
+| `GEMINI_MODEL` | Optional AI Config | Default: `gemini-4-hydrogen` (or `gemini-3.5-flash-lite`). |
+| `GEMINI_SYSTEM_INSTRUCTION` | Optional AI Config | Global fallback system prompt when tenant prompt is unset. |
+| `GEMINI_TIMEOUT_MS` | Optional AI Config | Default `5500` ms (`1000`–`20000`). |
+| `WHATSAPP_QUEUE_WEBHOOK_URL` | Optional Async Queue | HTTPS worker URL (e.g., `https://api.aivarsh.in/api/v1/whatsapp-ai/worker` via relay). |
+| `WHATSAPP_QUEUE_SECRET` | Optional Async Queue / Worker | Bearer secret verified by `/api/v1/whatsapp-ai/worker` via `timingSafeEqual`. |
+| `FRONTEND_URL` | CORS & OAuth Redirect | Primary origin (default: `https://www.aivarsh.in`). |
+| `ALLOWED_ORIGINS` | Optional CORS | Extra approved origins (non-local `http://` rejected). |
 
 ---
 
-## 6. Local Development
+## 4. Meta Developer Console, OAuth & Webhook Setup
 
-Because Vite (`npm run dev`) only serves the frontend bundle, run Vercel CLI locally when testing `/api/*` HTTP endpoints interactively:
+### A. OAuth Flow (`/oauth/start` -> Meta -> `/oauth/callback` -> `/whatsapp-connect`)
+1. Register exact Valid OAuth Redirect URI in Meta:
+   `https://api.aivarsh.in/api/v1/whatsapp-ai/oauth/callback`
+2. Initiate OAuth via `https://api.aivarsh.in/api/v1/whatsapp-ai/oauth/start?tenantId=<tenant_id>`.
+   - Issues signed HMAC state (`v1.<payload>.<sig>`) using `OAUTH_STATE_SECRET`, records nonce in `oauth_states`, sets `HttpOnly; SameSite=Lax; Secure` cookie `aivarsh_oauth_state` (`Path=/api/v1/whatsapp-ai/oauth`), and redirects to Meta.
+3. On callback (`/api/v1/whatsapp-ai/oauth/callback`):
+   - **Unconditionally requires** `aivarsh_oauth_state` cookie (`403 OAUTH_STATE_COOKIE_MISSING` if absent).
+   - Verifies cookie binding, signature, expiration (`10m`), and atomic PostgreSQL single-use nonce consumption (`403 INVALID_OAUTH_STATE` on replay/tamper/expiry).
+   - Exchanges authorization `code` server-side, encrypts `accessToken` with AES-256-GCM + tenant AAD, persists in `whatsapp_integrations`, clears cookie, and `302` redirects browser requests to `https://www.aivarsh.in/whatsapp-connect?status=connected&...` (never placing tokens in URLs, responses, or logs).
+
+### B. WhatsApp Webhook Setup (`/api/v1/whatsapp-ai/webhook`)
+1. Configure **Callback URL**: `https://api.aivarsh.in/api/v1/whatsapp-ai/webhook`
+2. Configure **Verify Token**: identical string set in Vercel `META_WEBHOOK_VERIFY_TOKEN`.
+3. Subscribe to field **`messages`** under WhatsApp Business Account webhooks.
+4. Verification & event pipeline:
+   - `GET`: Validates `hub.mode=subscribe`, compares `hub.verify_token` with `timingSafeEqualString`, returns `200 text/plain` exact `hub.challenge` (or `403` `Forbidden` / `400`).
+   - `POST`: Enforces `256 KB` body cap -> verifies `X-Hub-Signature-256` against exact raw bytes -> parses payload -> claims durable `webhook_events` row (`UNIQUE (provider, event_key)`) -> routes `status` updates to `message_logs` and inbound `messages` to either `WebhookQueueAdapter` (external worker) or `InlineMessageQueueAdapter` -> claims `message_logs` (`UNIQUE (tenant_id, inbound_message_id)`) -> generates reply via Gemini (`store: false`) -> dispatches WhatsApp Cloud API reply with decrypted tenant token.
+
+---
+
+## 5. Implemented vs. External Infrastructure Still Required
+
+### Implemented & Verified Locally (With Mocks)
+- OAuth start/callback security hardening (mandatory cookie check, dedicated `OAUTH_STATE_SECRET`, replay defense, frontend status redirect route `/whatsapp-connect`).
+- PostgreSQL SQL migration (`001_init.sql`), migration runner (`scripts/run-migrations.mjs`), AES-256-GCM token encryption/decryption with tenant AAD, connection pooling, atomic deduplication, and duplicate-reply prevention (`mock PgQueryable` verified).
+- Gemini SDK integration (`@google/genai` `gemini-4-hydrogen`, timeouts, transient retries, fallback handling) and WhatsApp Graph API text dispatch + modular message handler registry (verified with mocked transports).
+- Readiness check (`/api/ready`), liveness check (`/api/health`), authenticated worker (`/api/v1/whatsapp-ai/worker`), rate limits, redacted structured logging, and strict CORS.
+
+### External Provisioning & Credentials Required Before Live Production
+1. **Provision PostgreSQL database** (e.g., Supabase or Neon), run `npm run db:migrate`, and set `DATABASE_URL` in Vercel Production env vars.
+2. **Generate & store secrets in Vercel Production env vars**: `TOKEN_ENCRYPTION_KEY`, `OAUTH_STATE_SECRET`, `META_APP_ID`, `META_APP_SECRET`, `META_WEBHOOK_VERIFY_TOKEN`, `META_GRAPH_API_VERSION`, `GEMINI_API_KEY` (and optional `WHATSAPP_QUEUE_SECRET`).
+3. **DNS & Domain Binding:** Attach `api.aivarsh.in` in Vercel Project Domains and add the CNAME record in Hostinger DNS.
+4. **Tenant WABA Provisioning:** Complete OAuth or bind active `waba_id` + `phone_number_id` rows in `whatsapp_integrations` for each clinic tenant.
+5. **External Queue Relay (Recommended for High Volume):** If inline Gemini + Meta calls approach serverless timeout under load, configure Upstash QStash (or Supabase queue relay) targeting `/api/v1/whatsapp-ai/worker` via `WHATSAPP_QUEUE_WEBHOOK_URL` and `WHATSAPP_QUEUE_SECRET`.
+
+---
+
+## 6. Local Validation & Testing Commands
 
 ```bash
-npx vercel dev
+npm run check:api   # Strict TypeScript check on api/, lib/, tests/
+npm run test:api    # Runs comprehensive mocked security, DB, OAuth, webhook & AI tests
+npm run lint        # Oxlint check
+npm run build       # Frontend TypeScript + Vite build + postbuild SEO generation
 ```
 
-For fast automated verification of all endpoints and security edge cases without network calls or real secrets:
-
-```bash
-npm run test:api
-```
+> Do **not** deploy, push, modify DNS, or update Vercel production environment variables without explicit user approval.
 
 ---
 
-## 7. Vercel Deployment & Domain Configuration (Hostinger + Vercel)
+## 7. Production Security Checklist
 
-> Do **not** deploy or change DNS/environment variables until ready for production approval.
-
-1. **Vercel Project:** Keep using the existing connected Vercel project (`aivarsh`) linked to the GitHub repository (`main` branch). Do not create a duplicate Vercel project.
-2. **Environment Variables:** Populate the Production environment variables in Vercel Dashboard from `.env.example`.
-3. **Custom Backend Domain (`api.aivarsh.in`):**
-   - In **Vercel Dashboard -> Project -> Settings -> Domains**, add `api.aivarsh.in` as an alias on the **same project** (keeping `www.aivarsh.in` and `aivarsh.in` redirects untouched).
-   - In **Hostinger DNS Zone Editor** for `aivarsh.in`, add the exact `CNAME` record shown by Vercel (typically `Name: api`, `Target: cname.vercel-dns.com` or the Vercel-assigned target).
-   - Wait for SSL certificate issuance in Vercel before registering URLs in Meta.
+- [ ] `OAUTH_STATE_SECRET` is `>= 32` random characters and distinct from `META_APP_SECRET`.
+- [ ] `TOKEN_ENCRYPTION_KEY` is 32 random bytes generated locally (`crypto.randomBytes(32).toString('hex')`).
+- [ ] `DATABASE_URL` uses SSL (`sslmode=verify-full` / TLS verified) and `001_init.sql` migration has run cleanly.
+- [ ] Preview / staging deployments use sandbox Meta App & test PostgreSQL credentials rather than production keys.
+- [ ] `/api/ready` returns HTTP `200` (`status: "ready"`) with all `checks` `true` after Vercel env configuration.
+- [ ] Meta App Dashboard Verify Token and Valid OAuth Redirect URI match production Vercel values exactly.
 
 ---
 
-## 8. Meta Developer App Configuration
+## 8. Known Limitations
 
-1. **OAuth Initiation & Redirect URIs (Facebook Login for Business / Embedded Signup):**
-   - Start authorization by sending business administrators to:
-     `https://api.aivarsh.in/api/v1/whatsapp-ai/oauth/start` (optional `?tenantId=<id>`)
-   - Register the exact Valid OAuth Redirect URI in Meta:
-     `https://api.aivarsh.in/api/v1/whatsapp-ai/oauth/callback`
-2. **WhatsApp Webhook Registration:**
-   - **Callback URL:** `https://api.aivarsh.in/api/v1/whatsapp-ai/webhook`
-   - **Verify Token:** Exact value configured in Vercel `META_WEBHOOK_VERIFY_TOKEN`.
-3. **Webhook Verification Flow:**
-   - Meta sends `GET https://api.aivarsh.in/api/v1/whatsapp-ai/webhook?hub.mode=subscribe&hub.verify_token=...&hub.challenge=...`.
-   - The backend performs a constant-time SHA-256 comparison of `hub.verify_token` and returns HTTP `200 text/plain` with the raw `hub.challenge` string (or HTTP `403` on mismatch).
-4. **Subscribe to Webhook Fields:**
-   - Subscribe to `messages` under WhatsApp Business Account webhooks once verified.
-
----
-
-## 9. Production Testing & Verification
-
-After deployment and DNS/SSL readiness, run read-only checks against `https://api.aivarsh.in`:
-
-```bash
-# 1. Health check (expect HTTP 200 JSON)
-curl -i https://api.aivarsh.in/api/health
-
-# 2. Frontend stays intact (expect HTTP 200)
-curl -I https://www.aivarsh.in/privacy
-
-# 3. Webhook verification failure test (expect HTTP 403)
-curl -i "https://api.aivarsh.in/api/v1/whatsapp-ai/webhook?hub.mode=subscribe&hub.verify_token=invalid&hub.challenge=test123"
-
-# 4. Unsigned webhook POST rejection test (expect HTTP 401)
-curl -i -X POST https://api.aivarsh.in/api/v1/whatsapp-ai/webhook \
-  -H "Content-Type: application/json" \
-  -d '{"object":"whatsapp_business_account","entry":[]}'
-```
-
----
-
-## 10. Troubleshooting
-
-- **404 on `/api/...`:** Verify `vercel.json` excludes `/api` in `rewrites` (`"/((?!api(?:/|$)).*)"`) and check Vercel Functions deployment logs.
-- **500 `SERVER_CONFIG_ERROR` on OAuth or Webhook:** Check Vercel Production Environment Variables (`META_APP_ID`, `META_APP_SECRET`, `META_WEBHOOK_VERIFY_TOKEN`, `META_GRAPH_API_VERSION`) and redeploy after adding env vars.
-- **401 `INVALID_WEBHOOK_SIGNATURE`:** Confirm `META_APP_SECRET` in Vercel matches the Meta App Dashboard **App Secret** (not the access token or verify token), and ensure no reverse proxy modifies the raw JSON body before Vercel receives it.
-- **403 `INVALID_OAUTH_STATE`:** Ensure OAuth flow starts with an HMAC state token signed with `OAUTH_STATE_SECRET` (or `META_APP_SECRET`) within the 10-minute TTL window and without URL truncation.
-- **403 on Meta Webhook Verify:** Ensure `META_WEBHOOK_VERIFY_TOKEN` matches the Meta App Dashboard **Verify Token** with no trailing spaces.
+- Rate limiting (`InMemoryRateLimitStore`) operates per serverless instance until backed by Upstash Redis (`RateLimitStore` interface is ready for drop-in Redis implementation).
+- Inbound message AI automation currently processes `text` messages (`image`, `audio`, `document`, `video`, `sticker` are cleanly acknowledged & skipped by stub handlers ready for multimodal Gemini expansion).
+- Inline Gemini + Meta dispatch runs synchronously inside the webhook `POST` handler unless `WHATSAPP_QUEUE_WEBHOOK_URL` + `WHATSAPP_QUEUE_SECRET` are configured to offload work asynchronously.

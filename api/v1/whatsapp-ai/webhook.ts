@@ -1,10 +1,13 @@
+import { type GeminiTextGenerator, createGeminiTextGenerator } from '../../../lib/ai/gemini.js';
 import {
   ConfigError,
+  getGeminiConfig,
   getWebhookEventConfig,
   getWebhookVerifyConfig,
   type EnvSource,
 } from '../../../lib/config.js';
 import {
+  applyRateLimit,
   errorResponse,
   initRequestContext,
   jsonResponse,
@@ -16,7 +19,9 @@ import { type Logger } from '../../../lib/logger.js';
 import {
   InvalidWebhookStructureError,
   parseWhatsAppWebhookPayload,
+  type FetchLike,
 } from '../../../lib/meta/whatsapp.js';
+import { type RateLimitStore } from '../../../lib/rateLimit.js';
 import {
   MAX_WEBHOOK_BODY_BYTES,
   PayloadTooLargeError,
@@ -24,12 +29,27 @@ import {
   timingSafeEqualString,
   verifyMetaWebhookSignature,
 } from '../../../lib/security.js';
-import { defaultIdempotencyStore, type IdempotencyStore } from '../../../lib/storage.js';
+import {
+  PersistenceUnavailableError,
+  resolvePostgresPersistence,
+  sha256PayloadDigest,
+  type BackendPersistence,
+} from '../../../lib/storage.js';
+import {
+  InlineMessageQueueAdapter,
+  WebhookQueueAdapter,
+  type MessageQueueAdapter,
+} from '../../../lib/whatsapp/queue.js';
 
 export interface WebhookHandlerDeps {
   env?: EnvSource;
-  idempotencyStore?: IdempotencyStore;
+  persistence?: BackendPersistence;
+  gemini?: GeminiTextGenerator | null;
+  queueAdapter?: MessageQueueAdapter;
+  rateLimitStore?: RateLimitStore;
+  fetchImpl?: FetchLike;
   maxBodyBytes?: number;
+  nowMs?: number;
 }
 
 const MAX_CHALLENGE_LENGTH = 256;
@@ -94,7 +114,7 @@ async function handleWebhookEventPost(
     return errorResponse(ctx, 500, 'SERVER_CONFIG_ERROR', 'Webhook receiver is not configured.');
   }
 
-  // 1. Read raw bytes with strict payload limit
+  // 1. Read raw UTF-8 bytes with strict payload limit
   let rawBody: Buffer;
   try {
     rawBody = await readRawBodyWithLimit(
@@ -110,7 +130,7 @@ async function handleWebhookEventPost(
     return errorResponse(ctx, 400, 'BODY_READ_ERROR', 'Failed to read request body.');
   }
 
-  // 2. Verify Meta X-Hub-Signature-256 against exact raw body bytes
+  // 2. Verify Meta X-Hub-Signature-256 against exact raw bytes
   const signatureHeader = ctx.request.headers.get('x-hub-signature-256');
   const isValidSignature = verifyMetaWebhookSignature(
     rawBody,
@@ -130,7 +150,7 @@ async function handleWebhookEventPost(
     );
   }
 
-  // 3. Parse JSON safely
+  // 3. Parse JSON & validate WhatsApp Cloud API schema
   let rawJson: unknown;
   try {
     rawJson = JSON.parse(rawBody.toString('utf8')) as unknown;
@@ -139,7 +159,6 @@ async function handleWebhookEventPost(
     return errorResponse(ctx, 400, 'INVALID_JSON_PAYLOAD', 'Request body must be valid JSON.');
   }
 
-  // 4. Validate structure and normalize message / status / unsupported events
   let batch;
   try {
     batch = parseWhatsAppWebhookPayload(rawJson);
@@ -152,60 +171,255 @@ async function handleWebhookEventPost(
     return errorResponse(ctx, 500, 'INTERNAL_ERROR', 'Unable to process webhook payload.');
   }
 
-  // 5. Idempotency check across normalized events
-  const store = deps.idempotencyStore ?? defaultIdempotencyStore;
+  // 4. Resolve durable PostgreSQL persistence (refuses silent in-memory fallback)
+  let persistence: BackendPersistence;
+  try {
+    persistence =
+      deps.persistence ??
+      resolvePostgresPersistence({
+        databaseUrl: eventConfig.databaseUrl,
+        tokenEncryptionKey: eventConfig.tokenEncryptionKey,
+        requireDatabase: true,
+        requireEncryptionKey: true,
+      });
+  } catch (err) {
+    const code = err instanceof PersistenceUnavailableError ? err.code : 'PERSISTENCE_UNAVAILABLE';
+    logger.error('webhook_persistence_unavailable', { errorCode: code });
+    return errorResponse(
+      ctx,
+      503,
+      code,
+      'Persistent database storage and encryption key are required to receive WhatsApp webhooks.'
+    );
+  }
+
+  const geminiGenerator =
+    deps.gemini !== undefined ? deps.gemini : createGeminiTextGenerator(getGeminiConfig(env));
+
+  const queueAdapter: MessageQueueAdapter =
+    deps.queueAdapter ??
+    (eventConfig.queueWebhookUrl && eventConfig.queueSecret
+      ? new WebhookQueueAdapter(eventConfig.queueWebhookUrl, eventConfig.queueSecret, deps.fetchImpl)
+      : new InlineMessageQueueAdapter({
+          persistence,
+          gemini: geminiGenerator,
+          graphApiVersion: eventConfig.metaGraphApiVersion,
+          fetchImpl: deps.fetchImpl,
+          logger,
+        }));
+
+  const payloadSha256 = sha256PayloadDigest(rawBody);
+  const routingTenantCache = new Map<string, string | undefined>();
+
+  async function resolveTenantIdForEvent(
+    phoneNumberId?: string,
+    wabaId?: string
+  ): Promise<string | undefined> {
+    if (!phoneNumberId && !wabaId) return undefined;
+    const cacheKey = `${phoneNumberId ?? ''}:${wabaId ?? ''}`;
+    if (routingTenantCache.has(cacheKey)) {
+      return routingTenantCache.get(cacheKey);
+    }
+    const found = persistence.findActiveIntegrationByRouting
+      ? await persistence.findActiveIntegrationByRouting({ phoneNumberId, wabaId })
+      : null;
+    const tid = found?.tenantId;
+    routingTenantCache.set(cacheKey, tid);
+    return tid;
+  }
+
   let receivedMessages = 0;
   let receivedStatuses = 0;
   let receivedUnsupported = 0;
   let duplicateEvents = 0;
+  let queuedMessages = 0;
+  let repliesSent = 0;
+  let duplicateRepliesSuppressed = 0;
+  let skippedUnavailable = 0;
+  let failedProcessing = 0;
 
   for (const event of batch.events) {
-    const isFirstSeen = await store.claimEvent(event.eventKey);
-    if (!isFirstSeen) {
+    const tenantId =
+      event.kind === 'message' || event.kind === 'status'
+        ? await resolveTenantIdForEvent(event.phoneNumberId, event.wabaId)
+        : undefined;
+
+    const claim = await persistence.claimWebhookEvent({
+      provider: 'meta_whatsapp',
+      eventKey: event.eventKey,
+      tenantId,
+      wabaId: event.wabaId,
+      phoneNumberId: event.kind === 'unsupported' ? undefined : event.phoneNumberId,
+      eventKind: event.kind,
+      messageId: event.kind === 'unsupported' ? undefined : event.messageId,
+      messageType: event.kind === 'message' ? event.messageType : undefined,
+      statusValue: event.kind === 'status' ? event.status : undefined,
+      payloadSha256,
+      payloadSummary: {
+        objectType: batch.objectType,
+        kind: event.kind,
+        ...(event.kind === 'message' ? { messageType: event.messageType } : {}),
+        ...(event.kind === 'status' ? { status: event.status, errorCode: event.errorCode } : {}),
+        ...(event.kind === 'unsupported' ? { field: event.field } : {}),
+      },
+      processingStatus: 'received',
+    });
+
+    if (!claim.inserted) {
       duplicateEvents += 1;
       continue;
     }
 
-    if (event.kind === 'message') {
-      receivedMessages += 1;
-    } else if (event.kind === 'status') {
+    if (event.kind === 'status') {
       receivedStatuses += 1;
-    } else {
+      if (persistence.updateOutboundDeliveryStatus) {
+        await persistence.updateOutboundDeliveryStatus(event.messageId, event.status);
+      }
+      if (claim.eventDbId !== undefined) {
+        await persistence.updateWebhookEventStatus(claim.eventDbId, 'processed', {
+          tenantId,
+        });
+      }
+      continue;
+    }
+
+    if (event.kind === 'unsupported') {
       receivedUnsupported += 1;
+      if (claim.eventDbId !== undefined) {
+        await persistence.updateWebhookEventStatus(claim.eventDbId, 'skipped');
+      }
+      continue;
+    }
+
+    // Inbound WhatsApp message
+    receivedMessages += 1;
+    try {
+      const dispatched = await queueAdapter.dispatch({
+        eventDbId: claim.eventDbId,
+        event,
+        requestId: ctx.requestId,
+      });
+
+      if (dispatched.mode === 'external_queue') {
+        queuedMessages += 1;
+        if (claim.eventDbId !== undefined) {
+          await persistence.updateWebhookEventStatus(claim.eventDbId, 'queued', {
+            tenantId,
+          });
+        }
+        continue;
+      }
+
+      const outcome = dispatched.outcome;
+      if (!outcome) {
+        skippedUnavailable += 1;
+        continue;
+      }
+
+      if (outcome.outcome === 'replied') {
+        repliesSent += 1;
+        if (claim.eventDbId !== undefined) {
+          await persistence.updateWebhookEventStatus(claim.eventDbId, 'processed', {
+            incrementAttempt: true,
+            tenantId: outcome.tenantId ?? tenantId,
+          });
+        }
+      } else if (outcome.outcome === 'duplicate_reply_suppressed') {
+        duplicateRepliesSuppressed += 1;
+        if (claim.eventDbId !== undefined) {
+          await persistence.updateWebhookEventStatus(claim.eventDbId, 'skipped', {
+            tenantId: outcome.tenantId ?? tenantId,
+          });
+        }
+      } else if (
+        outcome.outcome === 'failed_ai' ||
+        outcome.outcome === 'failed_whatsapp'
+      ) {
+        failedProcessing += 1;
+        if (claim.eventDbId !== undefined) {
+          await persistence.updateWebhookEventStatus(claim.eventDbId, 'failed', {
+            incrementAttempt: true,
+            lastError: outcome.errorCode,
+            tenantId: outcome.tenantId ?? tenantId,
+          });
+        }
+      } else {
+        skippedUnavailable += 1;
+        if (claim.eventDbId !== undefined) {
+          await persistence.updateWebhookEventStatus(claim.eventDbId, 'skipped', {
+            lastError: outcome.errorCode,
+            tenantId: outcome.tenantId ?? tenantId,
+          });
+        }
+      }
+    } catch (err) {
+      failedProcessing += 1;
+      logger.error('webhook_message_dispatch_error', {
+        messageId: event.messageId,
+        error: err,
+      });
+      if (claim.eventDbId !== undefined) {
+        await persistence.updateWebhookEventStatus(claim.eventDbId, 'failed', {
+          incrementAttempt: true,
+          lastError: 'DISPATCH_EXCEPTION',
+          tenantId,
+        });
+      }
     }
   }
 
-  const receivedTotal = receivedMessages + receivedStatuses + receivedUnsupported;
+  const allDuplicates =
+    receivedMessages + receivedStatuses + receivedUnsupported === 0 && duplicateEvents > 0;
+  const messagesProcessed = repliesSent > 0 || duplicateRepliesSuppressed > 0;
+  const repliesDispatched = repliesSent > 0;
 
-  logger.info('webhook_batch_received', {
+  let processingState: string;
+  if (allDuplicates) {
+    processingState = 'duplicate_ignored';
+  } else if (queuedMessages > 0 && repliesSent === 0) {
+    processingState = 'persisted_and_queued_for_async_worker';
+  } else if (repliesSent > 0) {
+    processingState = 'persisted_and_replied';
+  } else if (failedProcessing > 0) {
+    processingState = 'persisted_with_processing_errors';
+  } else if (skippedUnavailable > 0) {
+    processingState = 'persisted_without_ai_dispatch';
+  } else {
+    processingState = 'persisted_and_acknowledged';
+  }
+
+  logger.info('webhook_batch_completed', {
     objectType: batch.objectType,
     entryCount: batch.entryCount,
     receivedMessages,
     receivedStatuses,
     receivedUnsupported,
     duplicateEvents,
-    messageTypes: batch.events
-      .filter((e) => e.kind === 'message')
-      .map((e) => e.messageType),
-    statusTypes: batch.events
-      .filter((e) => e.kind === 'status')
-      .map((e) => e.status),
+    queuedMessages,
+    repliesSent,
+    duplicateRepliesSuppressed,
+    skippedUnavailable,
+    failedProcessing,
+    processingState,
   });
 
-  // Never falsely indicate that messages or replies were processed before a queue worker exists
   return jsonResponse(ctx, 200, {
     success: true,
-    status: receivedTotal === 0 && duplicateEvents > 0 ? 'duplicate_ignored' : 'received',
-    messagesProcessed: false,
-    repliesDispatched: false,
-    processingState: 'verified_and_acknowledged_only',
-    note: 'Webhook signature verified and event payload acknowledged without asynchronous message execution. Connect a PostgreSQL persistence and queue worker before enabling automated replies.',
+    status: allDuplicates ? 'duplicate_ignored' : 'received',
+    messagesProcessed,
+    repliesDispatched,
+    processingState,
     summary: {
       objectType: batch.objectType,
       receivedMessages,
       receivedStatuses,
       receivedUnsupported,
       duplicateEvents,
+      queuedMessages,
+      repliesSent,
+      duplicateRepliesSuppressed,
+      skippedUnavailable,
+      failedProcessing,
     },
     requestId: ctx.requestId,
   });
@@ -223,10 +437,24 @@ export async function handleWebhook(
   const { ctx, logger } = init;
 
   if (request.method === 'GET') {
+    const rateLimited = await applyRateLimit(
+      ctx,
+      { keyPrefix: 'webhook_get', limit: 60, windowMs: 60_000 },
+      deps.rateLimitStore,
+      deps.nowMs
+    );
+    if (rateLimited) return rateLimited;
     return handleWebhookVerification(ctx, env, logger);
   }
 
   if (request.method === 'POST') {
+    const rateLimited = await applyRateLimit(
+      ctx,
+      { keyPrefix: 'webhook_post', limit: 300, windowMs: 60_000 },
+      deps.rateLimitStore,
+      deps.nowMs
+    );
+    if (rateLimited) return rateLimited;
     return handleWebhookEventPost(ctx, env, deps, logger);
   }
 

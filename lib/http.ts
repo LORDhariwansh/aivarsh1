@@ -1,6 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { getBaseConfig, type BaseRuntimeConfig, type EnvSource } from './config.js';
 import { createLogger, type Logger } from './logger.js';
+import {
+  buildRateLimitHeaders,
+  defaultRateLimitStore,
+  extractClientIp,
+  type RateLimitPolicy,
+  type RateLimitStore,
+} from './rateLimit.js';
 import { getCorsHeaders, getSecurityHeaders } from './security.js';
 
 export interface ResponseContext {
@@ -8,6 +15,7 @@ export interface ResponseContext {
   requestId: string;
   config: BaseRuntimeConfig;
   allowedMethods: string[];
+  extraDefaultHeaders?: Record<string, string>;
 }
 
 export type InitContextResult =
@@ -60,12 +68,45 @@ export function initRequestContext(
   return { ok: true, ctx, logger };
 }
 
+export async function applyRateLimit(
+  ctx: ResponseContext,
+  policy: RateLimitPolicy,
+  store: RateLimitStore = defaultRateLimitStore,
+  nowMs?: number
+): Promise<Response | null> {
+  const ip = extractClientIp(ctx.request);
+  const decision = await store.consume(`${policy.keyPrefix}:${ip}`, policy.limit, policy.windowMs, nowMs);
+  const headers = buildRateLimitHeaders(decision);
+
+  if (!decision.allowed) {
+    return errorResponse(
+      ctx,
+      429,
+      'RATE_LIMITED',
+      'Too many requests. Please retry after the rate-limit window resets.',
+      headers
+    );
+  }
+
+  ctx.extraDefaultHeaders = {
+    ...(ctx.extraDefaultHeaders ?? {}),
+    ...headers,
+  };
+  return null;
+}
+
 export function createRequestId(request: Request): string {
   const headerId = request.headers.get('x-request-id')?.trim();
   if (headerId && /^[A-Za-z0-9\-_.]{8,64}$/.test(headerId)) {
     return headerId;
   }
   return randomUUID();
+}
+
+export function prefersJsonResponse(request: Request): boolean {
+  const accept = (request.headers.get('accept') ?? '').toLowerCase();
+  if (!accept) return false;
+  return accept.includes('application/json') && !accept.includes('text/html');
 }
 
 function buildHeaders(
@@ -76,6 +117,7 @@ function buildHeaders(
   return {
     ...getSecurityHeaders(ctx.requestId),
     ...getCorsHeaders(ctx.request, ctx.config.allowedOrigins, ctx.allowedMethods),
+    ...(ctx.extraDefaultHeaders ?? {}),
     ...(contentType ? { 'Content-Type': contentType } : {}),
     ...(extraHeaders ?? {}),
   };
@@ -102,6 +144,20 @@ export function textResponse(
   return new Response(body, {
     status,
     headers: buildHeaders(ctx, 'text/plain; charset=utf-8', extraHeaders),
+  });
+}
+
+export function redirectResponse(
+  ctx: ResponseContext,
+  location: string,
+  extraHeaders?: Record<string, string>
+): Response {
+  return new Response(null, {
+    status: 302,
+    headers: buildHeaders(ctx, undefined, {
+      Location: location,
+      ...(extraHeaders ?? {}),
+    }),
   });
 }
 
