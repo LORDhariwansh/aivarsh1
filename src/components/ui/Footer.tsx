@@ -163,6 +163,9 @@ export const Footer = () => {
             © {currentYear} AI VARSH. Less Manual Work. More Intelligent Business.
           </p>
           <div className="flex flex-wrap justify-center md:justify-end gap-5 sm:gap-6">
+            <Link to="/whatsapp-connect" className="text-xs font-mono text-lavender hover:text-white transition-colors">
+              WhatsApp Connect
+            </Link>
             <Link to="/privacy" className="text-xs font-mono text-text-dim hover:text-white transition-colors">
               Privacy Policy
             </Link>

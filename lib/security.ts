@@ -38,8 +38,10 @@ export function getCorsHeaders(
 
   return {
     'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Credentials': 'true',
     'Access-Control-Allow-Methods': allowedMethods.join(', '),
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Hub-Signature-256, X-Request-Id',
+    'Access-Control-Allow-Headers':
+      'Content-Type, Authorization, X-Hub-Signature-256, X-Request-Id, X-Tenant-Session',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
   };
@@ -256,7 +258,149 @@ export async function verifyOAuthState(
 
 export const OAUTH_STATE_COOKIE_NAME = 'aivarsh_oauth_state';
 const OAUTH_STATE_COOKIE_PATH = '/api/v1/whatsapp-ai/oauth';
+export const TENANT_SESSION_COOKIE_NAME = 'aivarsh_tenant_session';
+const EMBEDDED_SIGNUP_COOKIE_PATH = '/api/v1/whatsapp-ai/embedded-signup';
 const MAX_COOKIE_HEADER_LENGTH = 8192;
+const DEFAULT_TENANT_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+export interface SignedTenantSessionPayload {
+  purpose: 'tenant_session';
+  nonce: string;
+  iat: number;
+  exp: number;
+  tenantId: string;
+}
+
+export interface TenantSessionValidationResult {
+  valid: boolean;
+  reason?: string;
+  payload?: SignedTenantSessionPayload;
+}
+
+/**
+ * Issues a cryptographically signed session token scoped strictly to one AI VARSH tenant.
+ */
+export function createSignedTenantSessionToken(
+  secret: string,
+  options: {
+    tenantId: string;
+    ttlMs?: number;
+    nowMs?: number;
+  }
+): string {
+  const tenantId = options.tenantId.trim();
+  if (!isValidTenantId(tenantId)) {
+    throw new Error('Invalid tenant identifier for tenant session');
+  }
+
+  const now = options.nowMs ?? Date.now();
+  const ttlMs = options.ttlMs ?? DEFAULT_TENANT_SESSION_TTL_MS;
+  const payload: SignedTenantSessionPayload = {
+    purpose: 'tenant_session',
+    nonce: randomBytes(16).toString('hex'),
+    iat: now,
+    exp: now + ttlMs,
+    tenantId,
+  };
+
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signatureB64 = createHmac('sha256', secret).update(`ts1.${payloadB64}`).digest('base64url');
+  return `ts1.${payloadB64}.${signatureB64}`;
+}
+
+export function verifySignedTenantSessionToken(
+  token: string | null | undefined,
+  secret: string,
+  options: {
+    expectedTenantId: string;
+    nowMs?: number;
+  }
+): TenantSessionValidationResult {
+  if (!token || token.length > 1024) {
+    return { valid: false, reason: 'missing_tenant_session' };
+  }
+
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts[0] !== 'ts1') {
+    return { valid: false, reason: 'malformed_tenant_session' };
+  }
+
+  const [, payloadB64, signatureB64] = parts;
+  if (!payloadB64 || !signatureB64) {
+    return { valid: false, reason: 'malformed_tenant_session' };
+  }
+
+  const expectedSig = createHmac('sha256', secret).update(`ts1.${payloadB64}`).digest('base64url');
+  if (!timingSafeEqualString(signatureB64, expectedSig)) {
+    return { valid: false, reason: 'invalid_tenant_session_signature' };
+  }
+
+  let parsed: Partial<SignedTenantSessionPayload>;
+  try {
+    parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Partial<SignedTenantSessionPayload>;
+  } catch {
+    return { valid: false, reason: 'invalid_tenant_session_payload' };
+  }
+
+  if (
+    parsed.purpose !== 'tenant_session' ||
+    typeof parsed.nonce !== 'string' ||
+    !/^[0-9a-f]{32,128}$/i.test(parsed.nonce) ||
+    typeof parsed.iat !== 'number' ||
+    !Number.isFinite(parsed.iat) ||
+    typeof parsed.exp !== 'number' ||
+    !Number.isFinite(parsed.exp) ||
+    typeof parsed.tenantId !== 'string' ||
+    !isValidTenantId(parsed.tenantId)
+  ) {
+    return { valid: false, reason: 'incomplete_tenant_session_claims' };
+  }
+
+  const now = options.nowMs ?? Date.now();
+  if (parsed.iat > now + MAX_CLOCK_SKEW_MS) {
+    return { valid: false, reason: 'tenant_session_issued_in_future' };
+  }
+  if (now > parsed.exp) {
+    return { valid: false, reason: 'tenant_session_expired' };
+  }
+  if (parsed.tenantId !== options.expectedTenantId) {
+    return { valid: false, reason: 'tenant_authorization_mismatch' };
+  }
+
+  return {
+    valid: true,
+    payload: {
+      purpose: 'tenant_session',
+      nonce: parsed.nonce,
+      iat: parsed.iat,
+      exp: parsed.exp,
+      tenantId: parsed.tenantId,
+    },
+  };
+}
+
+export function buildTenantSessionCookieHeader(
+  token: string,
+  options: { maxAgeSeconds?: number; isHttps?: boolean } = {}
+): string {
+  const maxAge = options.maxAgeSeconds ?? 86400;
+  const isHttps = options.isHttps !== false;
+  const parts = [
+    `${TENANT_SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    `Path=${EMBEDDED_SIGNUP_COOKIE_PATH}`,
+    `Max-Age=${maxAge}`,
+    'HttpOnly',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (isHttps) {
+    parts.push('Secure');
+  }
+  return parts.join('; ');
+}
+
+export function clearTenantSessionCookieHeader(isHttps = true): string {
+  return buildTenantSessionCookieHeader('', { maxAgeSeconds: 0, isHttps });
+}
 
 export function parseCookieValue(cookieHeader: string | null, cookieName: string): string | null {
   if (!cookieHeader || cookieHeader.length > MAX_COOKIE_HEADER_LENGTH) {

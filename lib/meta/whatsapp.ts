@@ -39,7 +39,7 @@ export interface ExchangeOAuthCodeParams {
   code: string;
   appId: string;
   appSecret: string;
-  redirectUri: string;
+  redirectUri?: string;
   graphApiVersion: string;
   fetchImpl?: FetchLike;
 }
@@ -68,12 +68,15 @@ export async function exchangeOAuthCodeForToken(
   const fetchFn = params.fetchImpl ?? fetch;
   const endpoint = `https://graph.facebook.com/${params.graphApiVersion}/oauth/access_token`;
 
+  // Embedded Signup FB.login authorization codes MUST omit redirect_uri to avoid Meta error 100/36008.
   const formBody = new URLSearchParams({
     client_id: params.appId,
-    redirect_uri: params.redirectUri,
     client_secret: params.appSecret,
     code: params.code,
   });
+  if (params.redirectUri) {
+    formBody.set('redirect_uri', params.redirectUri);
+  }
 
   let response: Response;
   try {
@@ -495,4 +498,313 @@ export function parseWhatsAppWebhookPayload(payload: unknown): ParsedWebhookBatc
     entryCount: payload.entry.length,
     events,
   };
+}
+
+export interface DebugTokenDiscoveryResult {
+  wabaId?: string;
+  scopes: string[];
+}
+
+export interface WabaDetailsResult {
+  id: string;
+  name?: string;
+  businessPortfolioId?: string;
+  businessPortfolioName?: string;
+}
+
+export interface WabaPhoneNumberResult {
+  phoneNumberId?: string;
+  displayPhoneNumber?: string;
+  verifiedName?: string;
+  codeVerificationStatus?: string;
+  allNumbersCount: number;
+}
+
+export interface WabaSubscriptionResult {
+  subscribed: boolean;
+  errorMessage?: string;
+}
+
+async function metaGraphJsonRequest(
+  url: string,
+  options: {
+    method?: 'GET' | 'POST' | 'DELETE';
+    bearerToken: string;
+    fetchImpl?: FetchLike;
+    timeoutMs?: number;
+  }
+): Promise<{ ok: boolean; status: number; body: Record<string, unknown> | null }> {
+  const fetchFn = options.fetchImpl ?? fetch;
+  const response = await fetchFn(url, {
+    method: options.method ?? 'GET',
+    headers: {
+      Authorization: `Bearer ${options.bearerToken}`,
+      Accept: 'application/json',
+    },
+    signal: AbortSignal.timeout(options.timeoutMs ?? 8_000),
+  });
+
+  let parsedBody: Record<string, unknown> | null = null;
+  try {
+    parsedBody = (await response.json()) as Record<string, unknown>;
+  } catch {
+    parsedBody = null;
+  }
+
+  return { ok: response.ok, status: response.status, body: parsedBody };
+}
+
+/**
+ * Inspects an OAuth user access token using the Meta app token to discover granted granular scopes
+ * and the authorized WABA ID when browser WA_EMBEDDED_SIGNUP postMessage metadata was omitted.
+ */
+export async function discoverWabaIdFromToken(params: {
+  appId: string;
+  appSecret: string;
+  accessToken: string;
+  graphApiVersion: string;
+  fetchImpl?: FetchLike;
+}): Promise<DebugTokenDiscoveryResult> {
+  const endpoint = `https://graph.facebook.com/${params.graphApiVersion}/debug_token?input_token=${encodeURIComponent(
+    params.accessToken
+  )}`;
+
+  try {
+    const res = await metaGraphJsonRequest(endpoint, {
+      method: 'GET',
+      bearerToken: `${params.appId}|${params.appSecret}`,
+      fetchImpl: params.fetchImpl,
+    });
+    if (!res.ok || !res.body || !isRecord(res.body.data)) {
+      return { scopes: [] };
+    }
+
+    const data = res.body.data;
+    const rawScopes = Array.isArray(data.scopes)
+      ? data.scopes.filter((s): s is string => typeof s === 'string' && s.length > 0)
+      : [];
+
+    let wabaId: string | undefined;
+    if (Array.isArray(data.granular_scopes)) {
+      for (const entry of data.granular_scopes) {
+        if (!isRecord(entry)) continue;
+        const scope = typeof entry.scope === 'string' ? entry.scope : '';
+        if (scope && !rawScopes.includes(scope)) {
+          rawScopes.push(scope);
+        }
+        if (
+          (scope === 'whatsapp_business_management' || scope === 'whatsapp_business_messaging') &&
+          Array.isArray(entry.target_ids)
+        ) {
+          const candidate = entry.target_ids.find(
+            (id): id is string => typeof id === 'string' && /^[0-9]{4,32}$/.test(id)
+          );
+          if (candidate) {
+            wabaId = candidate;
+            break;
+          }
+        }
+      }
+    }
+
+    return { wabaId, scopes: rawScopes };
+  } catch {
+    return { scopes: [] };
+  }
+}
+
+/**
+ * Retrieves WhatsApp Business Account metadata and optional Business Portfolio owner details.
+ */
+export async function fetchWabaDetails(params: {
+  wabaId: string;
+  accessToken: string;
+  graphApiVersion: string;
+  fetchImpl?: FetchLike;
+}): Promise<WabaDetailsResult> {
+  const baseUrl = `https://graph.facebook.com/${params.graphApiVersion}/${encodeURIComponent(
+    params.wabaId
+  )}`;
+
+  try {
+    let res = await metaGraphJsonRequest(`${baseUrl}?fields=id,name,owner_business_info`, {
+      method: 'GET',
+      bearerToken: params.accessToken,
+      fetchImpl: params.fetchImpl,
+    });
+
+    if (!res.ok) {
+      res = await metaGraphJsonRequest(`${baseUrl}?fields=id,name`, {
+        method: 'GET',
+        bearerToken: params.accessToken,
+        fetchImpl: params.fetchImpl,
+      });
+    }
+
+    if (!res.ok || !res.body) {
+      return { id: params.wabaId };
+    }
+
+    const name = typeof res.body.name === 'string' && res.body.name.trim() ? res.body.name.trim() : undefined;
+    const ownerInfo = isRecord(res.body.owner_business_info) ? res.body.owner_business_info : undefined;
+    const businessPortfolioId =
+      ownerInfo && typeof ownerInfo.id === 'string' && /^[0-9]{4,32}$/.test(ownerInfo.id)
+        ? ownerInfo.id
+        : undefined;
+    const businessPortfolioName =
+      ownerInfo && typeof ownerInfo.name === 'string' && ownerInfo.name.trim()
+        ? ownerInfo.name.trim()
+        : undefined;
+
+    return {
+      id: typeof res.body.id === 'string' ? res.body.id : params.wabaId,
+      name: name ?? businessPortfolioName,
+      businessPortfolioId,
+      businessPortfolioName,
+    };
+  } catch {
+    return { id: params.wabaId };
+  }
+}
+
+/**
+ * Fetches phone numbers belonging to the connected WABA and selects the bound or first number.
+ */
+export async function fetchWabaPhoneNumbers(params: {
+  wabaId: string;
+  preferredPhoneNumberId?: string;
+  accessToken: string;
+  graphApiVersion: string;
+  fetchImpl?: FetchLike;
+}): Promise<WabaPhoneNumberResult> {
+  const endpoint = `https://graph.facebook.com/${params.graphApiVersion}/${encodeURIComponent(
+    params.wabaId
+  )}/phone_numbers?fields=id,display_phone_number,verified_name,code_verification_status`;
+
+  try {
+    const res = await metaGraphJsonRequest(endpoint, {
+      method: 'GET',
+      bearerToken: params.accessToken,
+      fetchImpl: params.fetchImpl,
+    });
+    if (!res.ok || !res.body || !Array.isArray(res.body.data)) {
+      return { allNumbersCount: 0 };
+    }
+
+    const entries = res.body.data.filter(isRecord);
+    if (entries.length === 0) {
+      return { allNumbersCount: 0 };
+    }
+
+    const chosen =
+      (params.preferredPhoneNumberId
+        ? entries.find((item) => item.id === params.preferredPhoneNumberId)
+        : undefined) ?? entries[0];
+
+    const phoneNumberId =
+      typeof chosen.id === 'string' && /^[0-9]{4,32}$/.test(chosen.id)
+        ? chosen.id
+        : params.preferredPhoneNumberId;
+    const displayPhoneNumber =
+      typeof chosen.display_phone_number === 'string' && chosen.display_phone_number.trim()
+        ? chosen.display_phone_number.trim()
+        : undefined;
+    const verifiedName =
+      typeof chosen.verified_name === 'string' && chosen.verified_name.trim()
+        ? chosen.verified_name.trim()
+        : undefined;
+    const codeVerificationStatus =
+      typeof chosen.code_verification_status === 'string'
+        ? chosen.code_verification_status
+        : undefined;
+
+    return {
+      phoneNumberId,
+      displayPhoneNumber,
+      verifiedName,
+      codeVerificationStatus,
+      allNumbersCount: entries.length,
+    };
+  } catch {
+    return { allNumbersCount: 0 };
+  }
+}
+
+/**
+ * Subscribes the AI VARSH Meta app to webhooks on the newly onboarded WABA.
+ */
+export async function subscribeAppToWaba(params: {
+  wabaId: string;
+  accessToken: string;
+  graphApiVersion: string;
+  fetchImpl?: FetchLike;
+}): Promise<WabaSubscriptionResult> {
+  const endpoint = `https://graph.facebook.com/${params.graphApiVersion}/${encodeURIComponent(
+    params.wabaId
+  )}/subscribed_apps`;
+
+  try {
+    const res = await metaGraphJsonRequest(endpoint, {
+      method: 'POST',
+      bearerToken: params.accessToken,
+      fetchImpl: params.fetchImpl,
+    });
+    if (res.ok && res.body?.success === true) {
+      return { subscribed: true };
+    }
+    return {
+      subscribed: false,
+      errorMessage: `Meta subscribed_apps returned HTTP ${res.status}`,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? redactString(err.message) : 'Network failure';
+    return { subscribed: false, errorMessage: msg };
+  }
+}
+
+/**
+ * Unsubscribes the AI VARSH Meta app from webhooks on a disconnected customer WABA.
+ */
+export async function unsubscribeAppFromWaba(params: {
+  wabaId: string;
+  accessToken: string;
+  graphApiVersion: string;
+  fetchImpl?: FetchLike;
+}): Promise<{ unsubscribed: boolean }> {
+  const endpoint = `https://graph.facebook.com/${params.graphApiVersion}/${encodeURIComponent(
+    params.wabaId
+  )}/subscribed_apps`;
+
+  try {
+    const res = await metaGraphJsonRequest(endpoint, {
+      method: 'DELETE',
+      bearerToken: params.accessToken,
+      fetchImpl: params.fetchImpl,
+    });
+    return { unsubscribed: res.ok && res.body?.success !== false };
+  } catch {
+    return { unsubscribed: false };
+  }
+}
+
+/**
+ * Best-effort token/permission revocation when a customer disconnects WhatsApp Business.
+ */
+export async function revokeMetaTokenPermissions(params: {
+  accessToken: string;
+  graphApiVersion: string;
+  fetchImpl?: FetchLike;
+}): Promise<{ revoked: boolean }> {
+  const endpoint = `https://graph.facebook.com/${params.graphApiVersion}/me/permissions`;
+
+  try {
+    const res = await metaGraphJsonRequest(endpoint, {
+      method: 'DELETE',
+      bearerToken: params.accessToken,
+      fetchImpl: params.fetchImpl,
+    });
+    return { revoked: res.ok };
+  } catch {
+    return { revoked: false };
+  }
 }

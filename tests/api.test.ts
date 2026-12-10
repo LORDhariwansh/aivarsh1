@@ -5,6 +5,7 @@ import { handleHealth } from '../api/health.js';
 import { handleReady } from '../api/ready.js';
 import { handleOAuthCallback } from '../api/v1/whatsapp-ai/oauth/callback.js';
 import { handleOAuthStart } from '../api/v1/whatsapp-ai/oauth/start.js';
+import { handleEmbeddedSignup } from '../api/v1/whatsapp-ai/embedded-signup.js';
 import { handleWebhook } from '../api/v1/whatsapp-ai/webhook.js';
 import { handleWorker } from '../api/v1/whatsapp-ai/worker.js';
 import { GeminiGenerationError, type GeminiTextGenerator } from '../lib/ai/gemini.js';
@@ -93,6 +94,10 @@ class MockPostgresDb implements PgQueryable {
       waba_id: string | null;
       phone_number_id: string | null;
       display_phone_number: string | null;
+      business_portfolio_id: string | null;
+      business_name: string | null;
+      webhook_subscribed: boolean;
+      onboarding_method: string;
       access_token_ciphertext: string;
       token_iv: string;
       token_auth_tag: string;
@@ -101,6 +106,7 @@ class MockPostgresDb implements PgQueryable {
       scopes: string[] | null;
       expires_at: string | null;
       status: string;
+      created_at: number;
       updated_at: number;
     }
   >();
@@ -202,6 +208,21 @@ class MockPostgresDb implements PgQueryable {
       return { rows: [], rowCount: 0 };
     }
 
+    if (sql.startsWith("SELECT tenant_id FROM whatsapp_integrations WHERE provider = 'meta_whatsapp' AND phone_number_id = $1")) {
+      const [phoneNumberId, tenantId] = values as [string, string];
+      const conflict = [...this.integrations.values()].find(
+        (wi) =>
+          wi.provider === 'meta_whatsapp' &&
+          wi.phone_number_id === phoneNumberId &&
+          wi.status === 'active' &&
+          wi.tenant_id !== tenantId
+      );
+      return {
+        rows: conflict ? ([{ tenant_id: conflict.tenant_id }] as unknown as R[]) : [],
+        rowCount: conflict ? 1 : 0,
+      };
+    }
+
     if (sql.startsWith('INSERT INTO whatsapp_integrations')) {
       const [
         tenantId,
@@ -209,6 +230,10 @@ class MockPostgresDb implements PgQueryable {
         wabaId,
         phoneNumberId,
         displayPhone,
+        businessPortfolioId,
+        businessName,
+        webhookSubscribed,
+        onboardingMethod,
         ciphertext,
         iv,
         authTag,
@@ -223,6 +248,10 @@ class MockPostgresDb implements PgQueryable {
         string | null,
         string | null,
         string | null,
+        string | null,
+        string | null,
+        boolean,
+        string,
         string,
         string,
         string,
@@ -235,16 +264,38 @@ class MockPostgresDb implements PgQueryable {
 
       const key = `${tenantId}:${provider}`;
       const prev = this.integrations.get(key);
-      const resolvedPhone = phoneNumberId ?? prev?.phone_number_id ?? null;
+      const wasRevoked = prev?.status === 'revoked';
+      const resolvedWaba = wasRevoked ? wabaId : (wabaId ?? prev?.waba_id ?? null);
+      const resolvedPhone = wasRevoked
+        ? phoneNumberId
+        : (phoneNumberId ?? prev?.phone_number_id ?? null);
+      const resolvedDisplayPhone = wasRevoked
+        ? displayPhone
+        : (displayPhone ?? prev?.display_phone_number ?? null);
+      const resolvedPortfolio = wasRevoked
+        ? businessPortfolioId
+        : (businessPortfolioId ?? prev?.business_portfolio_id ?? null);
+      const resolvedBusinessName = wasRevoked
+        ? businessName
+        : (businessName ?? prev?.business_name ?? null);
+      const resolvedSub = wasRevoked
+        ? webhookSubscribed
+        : Boolean(prev?.webhook_subscribed || webhookSubscribed);
       const status = resolvedPhone ? 'active' : initialStatus;
+      const nowMs = Date.now();
       const id = prev?.id ?? randomUUID();
+
       this.integrations.set(key, {
         id,
         tenant_id: tenantId,
         provider,
-        waba_id: wabaId ?? prev?.waba_id ?? null,
+        waba_id: resolvedWaba,
         phone_number_id: resolvedPhone,
-        display_phone_number: displayPhone ?? prev?.display_phone_number ?? null,
+        display_phone_number: resolvedDisplayPhone,
+        business_portfolio_id: resolvedPortfolio,
+        business_name: resolvedBusinessName,
+        webhook_subscribed: resolvedSub,
+        onboarding_method: onboardingMethod,
         access_token_ciphertext: ciphertext,
         token_iv: iv,
         token_auth_tag: authTag,
@@ -253,9 +304,91 @@ class MockPostgresDb implements PgQueryable {
         scopes: scopes ?? prev?.scopes ?? null,
         expires_at: expiresAt,
         status,
-        updated_at: Date.now(),
+        created_at: prev?.created_at ?? nowMs,
+        updated_at: nowMs,
       });
-      return { rows: [{ id, status } as unknown as R], rowCount: 1 };
+      return {
+        rows: [
+          {
+            id,
+            status,
+            business_portfolio_id: resolvedPortfolio,
+            business_name: resolvedBusinessName,
+            waba_id: resolvedWaba,
+            phone_number_id: resolvedPhone,
+            display_phone_number: resolvedDisplayPhone,
+            webhook_subscribed: resolvedSub,
+            expires_at: expiresAt,
+          } as unknown as R,
+        ],
+        rowCount: 1,
+      };
+    }
+
+    if (sql.includes('wi.id AS integration_id') && sql.includes('t.name AS tenant_name')) {
+      const [tenantId] = values as [string];
+      const wi = this.integrations.get(`${tenantId}:meta_whatsapp`);
+      if (!wi) return { rows: [], rowCount: 0 };
+      const t = this.tenants.get(wi.tenant_id);
+      if (!t) return { rows: [], rowCount: 0 };
+      return {
+        rows: [
+          {
+            integration_id: wi.id,
+            tenant_id: wi.tenant_id,
+            tenant_name: t.name,
+            status: wi.status,
+            onboarding_method: wi.onboarding_method,
+            business_name: wi.business_name,
+            business_portfolio_id: wi.business_portfolio_id,
+            waba_id: wi.waba_id,
+            phone_number_id: wi.phone_number_id,
+            display_phone_number: wi.display_phone_number,
+            webhook_subscribed: wi.webhook_subscribed,
+            token_type: wi.token_type,
+            expires_at: wi.expires_at,
+            created_at: new Date(wi.created_at).toISOString(),
+            updated_at: new Date(wi.updated_at).toISOString(),
+          } as unknown as R,
+        ],
+        rowCount: 1,
+      };
+    }
+
+    if (sql.includes('FROM whatsapp_integrations WHERE tenant_id = $1 AND provider =')) {
+      const [tenantId] = values as [string];
+      const wi = this.integrations.get(`${tenantId}:meta_whatsapp`);
+      if (!wi) return { rows: [], rowCount: 0 };
+      return {
+        rows: [
+          {
+            integration_id: wi.id,
+            tenant_id: wi.tenant_id,
+            status: wi.status,
+            waba_id: wi.waba_id,
+            phone_number_id: wi.phone_number_id,
+            access_token_ciphertext: wi.access_token_ciphertext,
+            token_iv: wi.token_iv,
+            token_auth_tag: wi.token_auth_tag,
+          } as unknown as R,
+        ],
+        rowCount: 1,
+      };
+    }
+
+    if (sql.startsWith("UPDATE whatsapp_integrations SET status = 'revoked'")) {
+      const [tenantId] = values as [string];
+      const wi = this.integrations.get(`${tenantId}:meta_whatsapp`);
+      if (wi) {
+        wi.status = 'revoked';
+        wi.webhook_subscribed = false;
+        wi.access_token_ciphertext = 'revoked';
+        wi.token_iv = 'revoked';
+        wi.token_auth_tag = 'revoked';
+        wi.expires_at = null;
+        wi.updated_at = Date.now();
+      }
+      return { rows: [], rowCount: wi ? 1 : 0 };
     }
 
     if (sql.includes('FROM whatsapp_integrations wi JOIN tenants t ON t.id = wi.tenant_id')) {
@@ -1406,4 +1539,581 @@ test('Unsupported HTTP methods return 405 Method Not Allowed across all endpoint
     )
   );
   assert.equal(workerGet.result.status, 405);
+
+  const embeddedPut = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', { method: 'PUT' }),
+      { env: TEST_ENV }
+    )
+  );
+  assert.equal(embeddedPut.result.status, 405);
+});
+
+test('Embedded Signup GET returns non-secret config + signed state/session and blocks cross-tenant/bad origin', async () => {
+  const fakeDb = new MockPostgresDb();
+  const persistence = new PostgresBackendPersistence(fakeDb, TEST_ENCRYPTION_KEY_HEX);
+  const envWithConfig: EnvSource = {
+    ...TEST_ENV,
+    META_OAUTH_CONFIG_ID: '1827275585242119',
+  };
+
+  // Unapproved origin must be blocked
+  const badOriginRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_a', {
+        method: 'GET',
+        headers: { Origin: 'https://evil.example' },
+      }),
+      { env: envWithConfig, persistence }
+    )
+  );
+  assert.equal(badOriginRes.result.status, 403);
+
+  const initRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_a', {
+        method: 'GET',
+        headers: { Origin: 'https://www.aivarsh.in' },
+      }),
+      { env: envWithConfig, persistence }
+    )
+  );
+  assert.equal(initRes.result.status, 200);
+  assert.equal(initRes.result.headers.get('access-control-allow-origin'), 'https://www.aivarsh.in');
+  assert.equal(initRes.result.headers.get('access-control-allow-credentials'), 'true');
+  assert.ok(initRes.result.headers.get('set-cookie')?.includes('aivarsh_tenant_session='));
+
+  const bodyText = await initRes.result.text();
+  assert.ok(!bodyText.includes(TEST_ENV.META_APP_SECRET!));
+  const payload = JSON.parse(bodyText) as {
+    success: boolean;
+    connected: boolean;
+    embeddedSignup: {
+      appId: string;
+      configId: string;
+      stateToken: string;
+      customerSessionToken: string;
+    };
+  };
+  assert.equal(payload.success, true);
+  assert.equal(payload.connected, false);
+  assert.equal(payload.embeddedSignup.appId, TEST_ENV.META_APP_ID);
+  assert.equal(payload.embeddedSignup.configId, '1827275585242119');
+  assert.ok(payload.embeddedSignup.stateToken.startsWith('v1.'));
+  assert.ok(payload.embeddedSignup.customerSessionToken.startsWith('ts1.'));
+
+  // Using clinic_a session token to inspect clinic_b fails with 403 TENANT_AUTHORIZATION_MISMATCH
+  const crossTenantRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_b', {
+        method: 'GET',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'X-Tenant-Session': payload.embeddedSignup.customerSessionToken,
+        },
+      }),
+      { env: envWithConfig, persistence }
+    )
+  );
+  assert.equal(crossTenantRes.result.status, 403);
+  const crossJson = (await crossTenantRes.result.json()) as { error: { code: string } };
+  assert.equal(crossJson.error.code, 'TENANT_AUTHORIZATION_MISMATCH');
+});
+
+test('Embedded Signup end-to-end: code exchange without redirect_uri, WABA/phone hydration, webhook subscription, webhook -> Gemini -> WA reply, and disconnect/reconnect', async () => {
+  const fakeDb = new MockPostgresDb();
+  const persistence = new PostgresBackendPersistence(fakeDb, TEST_ENCRYPTION_KEY_HEX);
+  const envEs: EnvSource = {
+    ...TEST_ENV,
+    META_APP_ID: '1101283142266396',
+    META_OAUTH_CONFIG_ID: '1827275585242119',
+    META_GRAPH_API_VERSION: 'v26.0',
+  };
+
+  // 1. Dashboard initializes Embedded Signup session for customer clinic_apex
+  const getInit = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_apex', {
+        method: 'GET',
+        headers: { Origin: 'https://www.aivarsh.in' },
+      }),
+      { env: envEs, persistence }
+    )
+  );
+  assert.equal(getInit.result.status, 200);
+  const initJson = (await getInit.result.json()) as {
+    embeddedSignup: { stateToken: string; customerSessionToken: string };
+  };
+
+  const issuedTokenValue = 'EAAG_EMBEDDED_SIGNUP_FAKE_TOKEN_FOR_TEST';
+  const outboundSentCalls: Array<{ url: string; auth: string | null; body: string }> = [];
+  let tokenExchangeBodySeen = '';
+  let subscribedWabaSeen = '';
+  let unsubscribedWabaSeen = '';
+  let permissionsRevokedSeen = false;
+
+  const mockMetaFetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+
+    if (url.endsWith('/v26.0/oauth/access_token') && method === 'POST') {
+      tokenExchangeBodySeen = String(init?.body ?? '');
+      return new Response(
+        JSON.stringify({
+          access_token: issuedTokenValue,
+          token_type: 'bearer',
+          expires_in: 5184000,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('/v26.0/998877665544332?') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          id: '998877665544332',
+          name: 'Apex Dental Clinic WABA',
+          owner_business_info: { id: '445566778899001', name: 'Apex Healthcare Pvt Ltd' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('/v26.0/998877665544332/phone_numbers') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: '112233445566778',
+              display_phone_number: '+91 98765 43210',
+              verified_name: 'Apex Dental Care',
+              code_verification_status: 'VERIFIED',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.endsWith('/v26.0/998877665544332/subscribed_apps') && method === 'POST') {
+      subscribedWabaSeen = '998877665544332';
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (url.endsWith('/v26.0/112233445566778/messages') && method === 'POST') {
+      const headers = new Headers(init?.headers);
+      outboundSentCalls.push({
+        url,
+        auth: headers.get('authorization'),
+        body: String(init?.body ?? ''),
+      });
+      return new Response(
+        JSON.stringify({ messages: [{ id: 'wamid.es_outbound_001' }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.endsWith('/v26.0/998877665544332/subscribed_apps') && method === 'DELETE') {
+      unsubscribedWabaSeen = '998877665544332';
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (url.endsWith('/v26.0/me/permissions') && method === 'DELETE') {
+      permissionsRevokedSeen = true;
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response(JSON.stringify({ error: { message: 'Unexpected URL' } }), { status: 404 });
+  };
+
+  // 2. Complete Embedded Signup with authorization code & WA_EMBEDDED_SIGNUP metadata
+  const completeRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': initJson.embeddedSignup.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_apex',
+          code: 'AQD_META_JS_SDK_EMBEDDED_CODE_001',
+          state: initJson.embeddedSignup.stateToken,
+          wabaId: '998877665544332',
+          phoneNumberId: '112233445566778',
+          businessPortfolioId: '445566778899001',
+        }),
+      }),
+      { env: envEs, persistence, fetchImpl: mockMetaFetch }
+    )
+  );
+  assert.equal(completeRes.result.status, 200);
+  const completeText = await completeRes.result.text();
+  assert.ok(!completeText.includes(issuedTokenValue));
+  assert.ok(!completeText.includes(envEs.META_APP_SECRET!));
+  assert.ok(!completeRes.logs.some((line) => line.includes(issuedTokenValue)));
+
+  // Critical Meta JS SDK assertion: token exchange MUST omit redirect_uri
+  assert.ok(tokenExchangeBodySeen.includes('code=AQD_META_JS_SDK_EMBEDDED_CODE_001'));
+  assert.ok(!tokenExchangeBodySeen.includes('redirect_uri'));
+  assert.equal(subscribedWabaSeen, '998877665544332');
+
+  const completeJson = JSON.parse(completeText) as {
+    success: boolean;
+    connected: boolean;
+    webhookSubscribed: boolean;
+    integration: {
+      status: string;
+      businessName: string;
+      businessPortfolioId: string;
+      wabaId: string;
+      phoneNumberId: string;
+      displayPhoneNumber: string;
+    };
+    nextStateToken: string;
+    customerSessionToken: string;
+  };
+  assert.equal(completeJson.success, true);
+  assert.equal(completeJson.connected, true);
+  assert.equal(completeJson.webhookSubscribed, true);
+  assert.equal(completeJson.integration.status, 'active');
+  assert.equal(completeJson.integration.businessName, 'Apex Dental Care');
+  assert.equal(completeJson.integration.businessPortfolioId, '445566778899001');
+  assert.equal(completeJson.integration.wabaId, '998877665544332');
+  assert.equal(completeJson.integration.phoneNumberId, '112233445566778');
+  assert.equal(completeJson.integration.displayPhoneNumber, '+91 98765 43210');
+
+  // Ciphertext in DB must NOT equal plaintext access token
+  const storedRow = fakeDb.integrations.get('clinic_apex:meta_whatsapp');
+  assert.ok(storedRow);
+  assert.notEqual(storedRow.access_token_ciphertext, issuedTokenValue);
+  assert.equal(storedRow.onboarding_method, 'embedded_signup');
+
+  // 3. Replaying the exact same Embedded Signup stateToken must fail with 403
+  const replayRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': completeJson.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_apex',
+          code: 'AQD_META_JS_SDK_EMBEDDED_CODE_002',
+          state: initJson.embeddedSignup.stateToken,
+          wabaId: '998877665544332',
+          phoneNumberId: '112233445566778',
+        }),
+      }),
+      { env: envEs, persistence, fetchImpl: mockMetaFetch }
+    )
+  );
+  assert.equal(replayRes.result.status, 403);
+
+  // 4. Another tenant (clinic_rogue) CANNOT claim clinic_apex's active phoneNumberId (409 conflict)
+  const rogueInit = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_rogue', {
+        method: 'GET',
+        headers: { Origin: 'https://www.aivarsh.in' },
+      }),
+      { env: envEs, persistence }
+    )
+  );
+  const rogueInitJson = (await rogueInit.result.json()) as {
+    embeddedSignup: { stateToken: string; customerSessionToken: string };
+  };
+  const hijackRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': rogueInitJson.embeddedSignup.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_rogue',
+          code: 'AQD_META_JS_SDK_EMBEDDED_CODE_ROGUE',
+          state: rogueInitJson.embeddedSignup.stateToken,
+          wabaId: '998877665544332',
+          phoneNumberId: '112233445566778',
+        }),
+      }),
+      { env: envEs, persistence, fetchImpl: mockMetaFetch }
+    )
+  );
+  assert.equal(hijackRes.result.status, 409);
+
+  // 5. Incoming webhook for clinic_apex routes to its decrypted token & sends Gemini AI reply
+  const webhookBody = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: '998877665544332',
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              messaging_product: 'whatsapp',
+              metadata: {
+                display_phone_number: '919876543210',
+                phone_number_id: '112233445566778',
+              },
+              messages: [
+                {
+                  from: '919900112233',
+                  id: 'wamid.es_inbound_001',
+                  timestamp: '1735689600',
+                  type: 'text',
+                  text: { body: 'Hi, do you have slots open tomorrow morning?' },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  });
+
+  const mockGemini: GeminiTextGenerator = {
+    async generateReply() {
+      return {
+        replyText: 'Thank you for messaging Apex Dental Care! Clinic staff will confirm tomorrow morning slots shortly.',
+        model: 'gemini-4-hydrogen',
+        latencyMs: 120,
+      };
+    },
+  };
+
+  const webhookRes = await captureConsoleOutput(() =>
+    handleWebhook(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hub-Signature-256': signWebhookPayload(webhookBody, envEs.META_APP_SECRET!),
+        },
+        body: webhookBody,
+      }),
+      { env: envEs, persistence, gemini: mockGemini, fetchImpl: mockMetaFetch }
+    )
+  );
+  assert.equal(webhookRes.result.status, 200);
+  const webhookJson = (await webhookRes.result.json()) as {
+    repliesDispatched: boolean;
+    summary: { repliesSent: number };
+  };
+  assert.equal(webhookJson.repliesDispatched, true);
+  assert.equal(webhookJson.summary.repliesSent, 1);
+  assert.equal(outboundSentCalls.length, 1);
+  assert.equal(outboundSentCalls[0].auth, `Bearer ${issuedTokenValue}`);
+
+  // 6. Unauthorized or wrong-tenant disconnect must fail (401 missing, 403 mismatch)
+  const unauthDel = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_apex', {
+        method: 'DELETE',
+        headers: { Origin: 'https://www.aivarsh.in' },
+      }),
+      { env: envEs, persistence, fetchImpl: mockMetaFetch }
+    )
+  );
+  assert.equal(unauthDel.result.status, 401);
+
+  const wrongTenantDel = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_apex', {
+        method: 'DELETE',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'X-Tenant-Session': rogueInitJson.embeddedSignup.customerSessionToken,
+        },
+      }),
+      { env: envEs, persistence, fetchImpl: mockMetaFetch }
+    )
+  );
+  assert.equal(wrongTenantDel.result.status, 403);
+
+  // 7. Valid disconnect unsubscribes webhook, revokes token permissions, clears ciphertext, and stops future routing
+  const disconnectRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_apex', {
+        method: 'DELETE',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'X-Tenant-Session': completeJson.customerSessionToken,
+        },
+      }),
+      { env: envEs, persistence, fetchImpl: mockMetaFetch }
+    )
+  );
+  assert.equal(disconnectRes.result.status, 200);
+  const delJson = (await disconnectRes.result.json()) as {
+    success: boolean;
+    connected: boolean;
+    disconnected: boolean;
+    metaWebhookUnsubscribed: boolean;
+    metaPermissionsRevoked: boolean;
+    integration: { status: string; webhookSubscribed: boolean };
+  };
+  assert.equal(delJson.success, true);
+  assert.equal(delJson.connected, false);
+  assert.equal(delJson.disconnected, true);
+  assert.equal(delJson.metaWebhookUnsubscribed, true);
+  assert.equal(delJson.metaPermissionsRevoked, true);
+  assert.equal(delJson.integration.status, 'revoked');
+  assert.equal(unsubscribedWabaSeen, '998877665544332');
+  assert.equal(permissionsRevokedSeen, true);
+  assert.equal(fakeDb.integrations.get('clinic_apex:meta_whatsapp')?.access_token_ciphertext, 'revoked');
+
+  // Subsequent webhook for disconnected phone must NOT send automated reply
+  const postRevokeBody = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: '998877665544332',
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              messaging_product: 'whatsapp',
+              metadata: { phone_number_id: '112233445566778' },
+              messages: [
+                { from: '919900112233', id: 'wamid.es_inbound_002', type: 'text', text: { body: 'Ping?' } },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const postRevokeWebhook = await captureConsoleOutput(() =>
+    handleWebhook(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hub-Signature-256': signWebhookPayload(postRevokeBody, envEs.META_APP_SECRET!),
+        },
+        body: postRevokeBody,
+      }),
+      { env: envEs, persistence, gemini: mockGemini, fetchImpl: mockMetaFetch }
+    )
+  );
+  assert.equal(postRevokeWebhook.result.status, 200);
+  assert.equal(outboundSentCalls.length, 1);
+});
+
+test('Embedded Signup discovers WABA ID via debug_token when WA_EMBEDDED_SIGNUP metadata is absent', async () => {
+  const fakeDb = new MockPostgresDb();
+  const persistence = new PostgresBackendPersistence(fakeDb, TEST_ENCRYPTION_KEY_HEX);
+  const envEs: EnvSource = {
+    ...TEST_ENV,
+    META_APP_ID: '1101283142266396',
+    META_OAUTH_CONFIG_ID: '1827275585242119',
+    META_GRAPH_API_VERSION: 'v26.0',
+  };
+
+  const getInit = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_disc', {
+        method: 'GET',
+        headers: { Origin: 'https://www.aivarsh.in' },
+      }),
+      { env: envEs, persistence }
+    )
+  );
+  const initJson = (await getInit.result.json()) as {
+    embeddedSignup: { stateToken: string; customerSessionToken: string };
+  };
+
+  const mockMetaFetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+
+    if (url.endsWith('/oauth/access_token') && method === 'POST') {
+      return new Response(JSON.stringify({ access_token: 'EAAG_DISCOVERY_TOKEN', token_type: 'bearer' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/debug_token?')) {
+      return new Response(
+        JSON.stringify({
+          data: {
+            scopes: ['whatsapp_business_management', 'whatsapp_business_messaging'],
+            granular_scopes: [
+              { scope: 'whatsapp_business_management', target_ids: ['776655443322110'] },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/776655443322110?')) {
+      return new Response(JSON.stringify({ id: '776655443322110', name: 'Discovered Clinic WABA' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/776655443322110/phone_numbers')) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: '554433221100998', display_phone_number: '+91 90000 12345', verified_name: 'Discovered Clinic' },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/776655443322110/subscribed_apps') && method === 'POST') {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const completeRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': initJson.embeddedSignup.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_disc',
+          code: 'AQD_DISCOVERY_CODE_001',
+          state: initJson.embeddedSignup.stateToken,
+        }),
+      }),
+      { env: envEs, persistence, fetchImpl: mockMetaFetch }
+    )
+  );
+  assert.equal(completeRes.result.status, 200);
+  const json = (await completeRes.result.json()) as {
+    connected: boolean;
+    integration: { wabaId: string; phoneNumberId: string; displayPhoneNumber: string; businessName: string };
+  };
+  assert.equal(json.connected, true);
+  assert.equal(json.integration.wabaId, '776655443322110');
+  assert.equal(json.integration.phoneNumberId, '554433221100998');
+  assert.equal(json.integration.displayPhoneNumber, '+91 90000 12345');
+  assert.equal(json.integration.businessName, 'Discovered Clinic');
 });

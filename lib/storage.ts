@@ -40,15 +40,30 @@ export class PersistenceUnavailableError extends Error {
   }
 }
 
+export class IntegrationOwnershipConflictError extends Error {
+  public readonly code = 'INTEGRATION_OWNED_BY_OTHER_TENANT';
+
+  constructor(message = 'This WhatsApp Business number is already connected to another workspace.') {
+    super(message);
+    this.name = 'IntegrationOwnershipConflictError';
+  }
+}
+
+export type OnboardingMethod = 'oauth' | 'embedded_signup';
+
 export interface OAuthTokenRecord {
   provider: 'meta_whatsapp';
   tenantId: string;
   tokenType: string;
   expiresInSeconds?: number;
   scopes?: string[];
+  businessPortfolioId?: string;
+  businessName?: string;
   wabaId?: string;
   phoneNumberId?: string;
   displayPhoneNumber?: string;
+  webhookSubscribed?: boolean;
+  onboardingMethod?: OnboardingMethod;
   receivedAt: string;
   // Sensitive credential passed strictly to encrypted DB persistence
   accessToken: string;
@@ -60,7 +75,41 @@ export interface TokenPersistenceResult {
   integrationId: string;
   status: IntegrationStatus;
   tenantId: string;
+  businessPortfolioId?: string;
+  businessName?: string;
+  wabaId?: string;
+  phoneNumberId?: string;
+  displayPhoneNumber?: string;
+  webhookSubscribed?: boolean;
+  expiresAt?: string;
   message: string;
+}
+
+export interface WhatsAppIntegrationSummary {
+  integrationId: string;
+  tenantId: string;
+  tenantName: string;
+  status: IntegrationStatus;
+  onboardingMethod: OnboardingMethod;
+  businessName?: string;
+  businessPortfolioId?: string;
+  wabaId?: string;
+  phoneNumberId?: string;
+  displayPhoneNumber?: string;
+  webhookSubscribed: boolean;
+  tokenType: string;
+  expiresAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RevocableIntegrationContext {
+  integrationId: string;
+  tenantId: string;
+  status: IntegrationStatus;
+  wabaId?: string;
+  phoneNumberId?: string;
+  accessToken?: string;
 }
 
 export interface ResolvedTenantIntegration {
@@ -125,6 +174,9 @@ export interface TokenPersistenceAdapter {
     phoneNumberId?: string;
     wabaId?: string;
   }) => Promise<ResolvedTenantIntegration | null>;
+  getIntegrationSummary?: (tenantId: string) => Promise<WhatsAppIntegrationSummary | null>;
+  getRevocableIntegrationContext?: (tenantId: string) => Promise<RevocableIntegrationContext | null>;
+  markIntegrationRevoked?: (tenantId: string) => Promise<WhatsAppIntegrationSummary | null>;
 }
 
 export interface WebhookEventStore {
@@ -263,6 +315,25 @@ export class PostgresBackendPersistence implements BackendPersistence {
     const key = this.requireEncryptionKey();
     await this.ensureTenantExists(record.tenantId);
 
+    // Enforce tenant isolation: prevent another tenant from hijacking an actively bound phone number
+    if (record.phoneNumberId) {
+      const conflictRes = await this.db.query<{ tenant_id: string }>(
+        `SELECT tenant_id
+         FROM whatsapp_integrations
+         WHERE provider = 'meta_whatsapp'
+           AND phone_number_id = $1
+           AND status = 'active'
+           AND tenant_id <> $2
+         LIMIT 1`,
+        [record.phoneNumberId, record.tenantId]
+      );
+      if ((conflictRes.rowCount ?? conflictRes.rows.length) > 0) {
+        throw new IntegrationOwnershipConflictError(
+          'This WhatsApp Phone Number ID is already connected to a different AI VARSH customer workspace.'
+        );
+      }
+    }
+
     const encrypted = encryptSecret(record.accessToken, key, {
       aad: buildTokenAad(record.provider, record.tenantId),
       keyVersion: 1,
@@ -274,18 +345,53 @@ export class PostgresBackendPersistence implements BackendPersistence {
         : null;
 
     const status: IntegrationStatus = record.phoneNumberId ? 'active' : 'pending_waba_binding';
+    const onboardingMethod: OnboardingMethod = record.onboardingMethod ?? 'oauth';
+    const webhookSubscribed = record.webhookSubscribed === true;
 
-    const res = await this.db.query<{ id: string; status: IntegrationStatus }>(
+    const res = await this.db.query<{
+      id: string;
+      status: IntegrationStatus;
+      business_portfolio_id: string | null;
+      business_name: string | null;
+      waba_id: string | null;
+      phone_number_id: string | null;
+      display_phone_number: string | null;
+      webhook_subscribed: boolean;
+      expires_at: string | Date | null;
+    }>(
       `INSERT INTO whatsapp_integrations (
          tenant_id, provider, waba_id, phone_number_id, display_phone_number,
+         business_portfolio_id, business_name, webhook_subscribed, onboarding_method,
          access_token_ciphertext, token_iv, token_auth_tag, token_key_version,
          token_type, scopes, expires_at, status, updated_at
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::timestamptz, $13, now())
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::timestamptz, $17, now())
        ON CONFLICT (tenant_id, provider) DO UPDATE SET
-         waba_id = COALESCE(EXCLUDED.waba_id, whatsapp_integrations.waba_id),
-         phone_number_id = COALESCE(EXCLUDED.phone_number_id, whatsapp_integrations.phone_number_id),
-         display_phone_number = COALESCE(EXCLUDED.display_phone_number, whatsapp_integrations.display_phone_number),
+         waba_id = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN EXCLUDED.waba_id
+           ELSE COALESCE(EXCLUDED.waba_id, whatsapp_integrations.waba_id)
+         END,
+         phone_number_id = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN EXCLUDED.phone_number_id
+           ELSE COALESCE(EXCLUDED.phone_number_id, whatsapp_integrations.phone_number_id)
+         END,
+         display_phone_number = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN EXCLUDED.display_phone_number
+           ELSE COALESCE(EXCLUDED.display_phone_number, whatsapp_integrations.display_phone_number)
+         END,
+         business_portfolio_id = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN EXCLUDED.business_portfolio_id
+           ELSE COALESCE(EXCLUDED.business_portfolio_id, whatsapp_integrations.business_portfolio_id)
+         END,
+         business_name = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN EXCLUDED.business_name
+           ELSE COALESCE(EXCLUDED.business_name, whatsapp_integrations.business_name)
+         END,
+         webhook_subscribed = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN EXCLUDED.webhook_subscribed
+           ELSE (whatsapp_integrations.webhook_subscribed OR EXCLUDED.webhook_subscribed)
+         END,
+         onboarding_method = EXCLUDED.onboarding_method,
          access_token_ciphertext = EXCLUDED.access_token_ciphertext,
          token_iv = EXCLUDED.token_iv,
          token_auth_tag = EXCLUDED.token_auth_tag,
@@ -294,17 +400,26 @@ export class PostgresBackendPersistence implements BackendPersistence {
          scopes = COALESCE(EXCLUDED.scopes, whatsapp_integrations.scopes),
          expires_at = EXCLUDED.expires_at,
          status = CASE
-           WHEN COALESCE(EXCLUDED.phone_number_id, whatsapp_integrations.phone_number_id) IS NOT NULL THEN 'active'
+           WHEN (
+             CASE
+               WHEN whatsapp_integrations.status = 'revoked' THEN EXCLUDED.phone_number_id
+               ELSE COALESCE(EXCLUDED.phone_number_id, whatsapp_integrations.phone_number_id)
+             END
+           ) IS NOT NULL THEN 'active'
            ELSE 'pending_waba_binding'
          END,
          updated_at = now()
-       RETURNING id, status`,
+       RETURNING id, status, business_portfolio_id, business_name, waba_id, phone_number_id, display_phone_number, webhook_subscribed, expires_at`,
       [
         record.tenantId,
         record.provider,
         record.wabaId ?? null,
         record.phoneNumberId ?? null,
         record.displayPhoneNumber ?? null,
+        record.businessPortfolioId ?? null,
+        record.businessName ?? null,
+        webhookSubscribed,
+        onboardingMethod,
         encrypted.ciphertext,
         encrypted.iv,
         encrypted.authTag,
@@ -317,15 +432,27 @@ export class PostgresBackendPersistence implements BackendPersistence {
     );
 
     const row = res.rows[0];
+    const resolvedExpiresAt =
+      row?.expires_at instanceof Date
+        ? row.expires_at.toISOString()
+        : (row?.expires_at ?? expiresAtIso ?? undefined);
+
     return {
       persisted: true,
       storageMode: 'database',
       integrationId: row?.id ?? 'unknown',
       status: row?.status ?? status,
       tenantId: record.tenantId,
+      businessPortfolioId: row?.business_portfolio_id ?? record.businessPortfolioId,
+      businessName: row?.business_name ?? record.businessName,
+      wabaId: row?.waba_id ?? record.wabaId,
+      phoneNumberId: row?.phone_number_id ?? record.phoneNumberId,
+      displayPhoneNumber: row?.display_phone_number ?? record.displayPhoneNumber,
+      webhookSubscribed: row?.webhook_subscribed ?? webhookSubscribed,
+      expiresAt: resolvedExpiresAt ?? undefined,
       message:
-        row?.status === 'active'
-          ? 'Encrypted WhatsApp integration credentials persisted and bound to phone number.'
+        (row?.status ?? status) === 'active'
+          ? 'Encrypted WhatsApp Business integration persisted and bound to phone number.'
           : 'Encrypted WhatsApp integration token persisted; bind a WABA phone_number_id to activate automated replies.',
     };
   }
@@ -445,6 +572,159 @@ export class PostgresBackendPersistence implements BackendPersistence {
       [tenantId]
     );
     return res.rows[0] ?? null;
+  }
+
+  public async getIntegrationSummary(tenantId: string): Promise<WhatsAppIntegrationSummary | null> {
+    const res = await this.db.query<{
+      integration_id: string;
+      tenant_id: string;
+      tenant_name: string;
+      status: IntegrationStatus;
+      onboarding_method: OnboardingMethod;
+      business_name: string | null;
+      business_portfolio_id: string | null;
+      waba_id: string | null;
+      phone_number_id: string | null;
+      display_phone_number: string | null;
+      webhook_subscribed: boolean;
+      token_type: string;
+      expires_at: string | Date | null;
+      created_at: string | Date;
+      updated_at: string | Date;
+    }>(
+      `SELECT
+         wi.id AS integration_id,
+         wi.tenant_id,
+         t.name AS tenant_name,
+         wi.status,
+         wi.onboarding_method,
+         wi.business_name,
+         wi.business_portfolio_id,
+         wi.waba_id,
+         wi.phone_number_id,
+         wi.display_phone_number,
+         wi.webhook_subscribed,
+         wi.token_type,
+         wi.expires_at,
+         wi.created_at,
+         wi.updated_at
+       FROM whatsapp_integrations wi
+       JOIN tenants t ON t.id = wi.tenant_id
+       WHERE wi.tenant_id = $1 AND wi.provider = 'meta_whatsapp'
+       LIMIT 1`,
+      [tenantId]
+    );
+
+    const row = res.rows[0];
+    if (!row) {
+      return null;
+    }
+
+    const toIso = (v: string | Date | null): string | undefined => {
+      if (!v) return undefined;
+      return v instanceof Date ? v.toISOString() : v;
+    };
+
+    return {
+      integrationId: row.integration_id,
+      tenantId: row.tenant_id,
+      tenantName: row.tenant_name,
+      status: row.status,
+      onboardingMethod: row.onboarding_method ?? 'oauth',
+      businessName: row.business_name ?? undefined,
+      businessPortfolioId: row.business_portfolio_id ?? undefined,
+      wabaId: row.waba_id ?? undefined,
+      phoneNumberId: row.phone_number_id ?? undefined,
+      displayPhoneNumber: row.display_phone_number ?? undefined,
+      webhookSubscribed: Boolean(row.webhook_subscribed),
+      tokenType: row.token_type,
+      expiresAt: toIso(row.expires_at),
+      createdAt: toIso(row.created_at) ?? new Date().toISOString(),
+      updatedAt: toIso(row.updated_at) ?? new Date().toISOString(),
+    };
+  }
+
+  public async getRevocableIntegrationContext(
+    tenantId: string
+  ): Promise<RevocableIntegrationContext | null> {
+    const res = await this.db.query<{
+      integration_id: string;
+      tenant_id: string;
+      status: IntegrationStatus;
+      waba_id: string | null;
+      phone_number_id: string | null;
+      access_token_ciphertext: string;
+      token_iv: string;
+      token_auth_tag: string;
+    }>(
+      `SELECT
+         id AS integration_id,
+         tenant_id,
+         status,
+         waba_id,
+         phone_number_id,
+         access_token_ciphertext,
+         token_iv,
+         token_auth_tag
+       FROM whatsapp_integrations
+       WHERE tenant_id = $1 AND provider = 'meta_whatsapp'
+       LIMIT 1`,
+      [tenantId]
+    );
+
+    const row = res.rows[0];
+    if (!row) {
+      return null;
+    }
+
+    let accessToken: string | undefined;
+    if (
+      row.status !== 'revoked' &&
+      this.encryptionKeyBytes &&
+      row.access_token_ciphertext &&
+      row.access_token_ciphertext !== 'revoked' &&
+      row.token_iv &&
+      row.token_auth_tag
+    ) {
+      try {
+        accessToken = decryptSecret(
+          {
+            ciphertext: row.access_token_ciphertext,
+            iv: row.token_iv,
+            authTag: row.token_auth_tag,
+          },
+          this.encryptionKeyBytes,
+          { aad: buildTokenAad('meta_whatsapp', row.tenant_id) }
+        );
+      } catch {
+        accessToken = undefined;
+      }
+    }
+
+    return {
+      integrationId: row.integration_id,
+      tenantId: row.tenant_id,
+      status: row.status,
+      wabaId: row.waba_id ?? undefined,
+      phoneNumberId: row.phone_number_id ?? undefined,
+      accessToken,
+    };
+  }
+
+  public async markIntegrationRevoked(tenantId: string): Promise<WhatsAppIntegrationSummary | null> {
+    await this.db.query(
+      `UPDATE whatsapp_integrations
+       SET status = 'revoked',
+           webhook_subscribed = false,
+           access_token_ciphertext = 'revoked',
+           token_iv = 'revoked',
+           token_auth_tag = 'revoked',
+           expires_at = NULL,
+           updated_at = now()
+       WHERE tenant_id = $1 AND provider = 'meta_whatsapp'`,
+      [tenantId]
+    );
+    return this.getIntegrationSummary(tenantId);
   }
 
   public async claimWebhookEvent(
