@@ -9,7 +9,36 @@ import { getPostgresPool, pingPostgresPool, type PgQueryable } from './db/pool.j
 
 export type TenantStatus = 'active' | 'suspended' | 'pending';
 export type IntegrationStatus = 'pending_waba_binding' | 'active' | 'revoked' | 'error';
-export type WebhookEventKind = 'message' | 'status' | 'unsupported';
+export type CoexistenceStatus =
+  | 'not_applicable'
+  | 'pending_verification'
+  | 'connected'
+  | 'offboarded'
+  | 'disconnected'
+  | 'unconfirmed';
+export type ContactsSyncStatus =
+  | 'not_started'
+  | 'requested'
+  | 'in_progress'
+  | 'completed'
+  | 'failed'
+  | 'expired';
+export type HistorySyncStatus =
+  | 'not_requested'
+  | 'declined'
+  | 'requested'
+  | 'in_progress'
+  | 'completed'
+  | 'failed'
+  | 'expired';
+export type WebhookEventKind =
+  | 'message'
+  | 'status'
+  | 'smb_message_echo'
+  | 'smb_app_state_sync'
+  | 'history'
+  | 'account_update'
+  | 'unsupported';
 export type WebhookProcessingStatus =
   | 'received'
   | 'queued'
@@ -18,6 +47,8 @@ export type WebhookProcessingStatus =
   | 'skipped'
   | 'failed';
 
+export type MessageSource = 'inbound_customer' | 'smb_app_echo' | 'history_import';
+
 export type MessageReplyStatus =
   | 'claimed'
   | 'ai_generated'
@@ -25,7 +56,9 @@ export type MessageReplyStatus =
   | 'failed_ai'
   | 'failed_whatsapp'
   | 'skipped_unsupported'
-  | 'duplicate_suppressed';
+  | 'duplicate_suppressed'
+  | 'echo_logged'
+  | 'history_archived';
 
 export class PersistenceUnavailableError extends Error {
   public readonly code: string;
@@ -49,7 +82,7 @@ export class IntegrationOwnershipConflictError extends Error {
   }
 }
 
-export type OnboardingMethod = 'oauth' | 'embedded_signup';
+export type OnboardingMethod = 'oauth' | 'embedded_signup' | 'coexistence';
 
 export interface OAuthTokenRecord {
   provider: 'meta_whatsapp';
@@ -91,12 +124,30 @@ export interface WhatsAppIntegrationSummary {
   tenantName: string;
   status: IntegrationStatus;
   onboardingMethod: OnboardingMethod;
+  coexistenceConfirmed: boolean;
+  coexistenceStatus: CoexistenceStatus;
+  isOnBizApp?: boolean;
+  platformType?: string;
   businessName?: string;
   businessPortfolioId?: string;
   wabaId?: string;
   phoneNumberId?: string;
   displayPhoneNumber?: string;
   webhookSubscribed: boolean;
+  syncDeadlineAt?: string;
+  contactsSyncStatus: ContactsSyncStatus;
+  contactsSyncRequestId?: string;
+  contactsSyncRequestedAt?: string;
+  contactsSyncCompletedAt?: string;
+  historySyncConsented: boolean;
+  historySyncStatus: HistorySyncStatus;
+  historySyncRequestId?: string;
+  historySyncProgress: number;
+  historySyncPhase?: number;
+  historySyncChunkOrder?: number;
+  historySyncRequestedAt?: string;
+  historySyncCompletedAt?: string;
+  lastSyncError?: string;
   tokenType: string;
   expiresAt?: string;
   createdAt: string;
@@ -112,6 +163,88 @@ export interface RevocableIntegrationContext {
   accessToken?: string;
 }
 
+export interface IntegrationSyncContext {
+  integrationId: string;
+  tenantId: string;
+  status: IntegrationStatus;
+  onboardingMethod: OnboardingMethod;
+  coexistenceConfirmed: boolean;
+  coexistenceStatus: CoexistenceStatus;
+  isOnBizApp?: boolean;
+  platformType?: string;
+  wabaId?: string;
+  phoneNumberId?: string;
+  displayPhoneNumber?: string;
+  syncDeadlineAt?: string;
+  contactsSyncStatus: ContactsSyncStatus;
+  contactsSyncRequestId?: string;
+  historySyncConsented: boolean;
+  historySyncStatus: HistorySyncStatus;
+  historySyncRequestId?: string;
+  accessToken?: string;
+}
+
+export interface CoexistenceStateUpdate {
+  onboardingMethod?: OnboardingMethod;
+  coexistenceConfirmed: boolean;
+  coexistenceStatus: CoexistenceStatus;
+  isOnBizApp?: boolean;
+  platformType?: string;
+  displayPhoneNumber?: string;
+  businessName?: string;
+  syncDeadlineAt?: string;
+}
+
+export interface SmbSyncAttemptUpdate {
+  contactsSyncStatus?: ContactsSyncStatus;
+  contactsSyncRequestId?: string;
+  contactsSyncRequestedAt?: string;
+  contactsSyncCompletedAt?: string;
+  historySyncConsented?: boolean;
+  historySyncStatus?: HistorySyncStatus;
+  historySyncRequestId?: string;
+  historySyncRequestedAt?: string;
+  historySyncCompletedAt?: string;
+  lastSyncError?: string | null;
+}
+
+export interface NonReplyMessageInput {
+  tenantId: string;
+  webhookEventId?: number;
+  phoneNumberId: string;
+  inboundMessageId: string;
+  inboundMessageType: string;
+  peerWaId?: string;
+  messageSource: 'smb_app_echo' | 'history_import';
+  replyStatus: 'echo_logged' | 'history_archived';
+}
+
+export interface SyncedContactInput {
+  tenantId: string;
+  phoneNumberId: string;
+  contactKey: string;
+  contactWaId?: string;
+  bsuid?: string;
+  parentBsuid?: string;
+  fullName?: string;
+  firstName?: string;
+  username?: string;
+  syncAction: string;
+}
+
+export interface HistoryChunkProgressUpdate {
+  phase?: number;
+  chunkOrder?: number;
+  progress?: number;
+}
+
+export interface AccountUpdateLifecycleInput {
+  wabaId?: string;
+  phoneNumberId?: string;
+  event: string;
+  reason?: string;
+}
+
 export interface ResolvedTenantIntegration {
   integrationId: string;
   tenantId: string;
@@ -121,6 +254,9 @@ export interface ResolvedTenantIntegration {
   aiModel?: string;
   wabaId?: string;
   phoneNumberId: string;
+  displayPhoneNumber?: string;
+  onboardingMethod?: OnboardingMethod;
+  coexistenceConfirmed?: boolean;
   status: IntegrationStatus;
   tokenType: string;
   expiresAt?: string;
@@ -177,6 +313,21 @@ export interface TokenPersistenceAdapter {
   getIntegrationSummary?: (tenantId: string) => Promise<WhatsAppIntegrationSummary | null>;
   getRevocableIntegrationContext?: (tenantId: string) => Promise<RevocableIntegrationContext | null>;
   markIntegrationRevoked?: (tenantId: string) => Promise<WhatsAppIntegrationSummary | null>;
+  getIntegrationSyncContext?: (tenantId: string) => Promise<IntegrationSyncContext | null>;
+  updateCoexistenceState?: (
+    tenantId: string,
+    update: CoexistenceStateUpdate
+  ) => Promise<WhatsAppIntegrationSummary | null>;
+  recordSmbSyncAttempt?: (
+    tenantId: string,
+    update: SmbSyncAttemptUpdate
+  ) => Promise<WhatsAppIntegrationSummary | null>;
+  recordHistoryChunkProgress?: (
+    tenantId: string,
+    update: HistoryChunkProgressUpdate
+  ) => Promise<void>;
+  upsertSyncedContact?: (input: SyncedContactInput) => Promise<void>;
+  applyAccountUpdateLifecycle?: (input: AccountUpdateLifecycleInput) => Promise<void>;
 }
 
 export interface WebhookEventStore {
@@ -196,6 +347,9 @@ export interface MessageLogStore {
   ) => Promise<{ claimed: boolean; logId?: number }>;
   markReplyResult: (logId: number, update: MarkReplyResultInput) => Promise<void>;
   updateOutboundDeliveryStatus?: (outboundMessageId: string, status: string) => Promise<void>;
+  recordNonReplyMessage?: (
+    input: NonReplyMessageInput
+  ) => Promise<{ inserted: boolean; logId?: number }>;
 }
 
 export interface BackendPersistence
@@ -223,6 +377,9 @@ interface IntegrationLookupRow {
   ai_model: string | null;
   waba_id: string | null;
   phone_number_id: string | null;
+  display_phone_number?: string | null;
+  onboarding_method?: OnboardingMethod | null;
+  coexistence_confirmed?: boolean | null;
   access_token_ciphertext: string;
   token_iv: string;
   token_auth_tag: string;
@@ -392,6 +549,50 @@ export class PostgresBackendPersistence implements BackendPersistence {
            ELSE (whatsapp_integrations.webhook_subscribed OR EXCLUDED.webhook_subscribed)
          END,
          onboarding_method = EXCLUDED.onboarding_method,
+         coexistence_confirmed = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN false
+           ELSE whatsapp_integrations.coexistence_confirmed
+         END,
+         coexistence_status = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN 'not_applicable'
+           ELSE whatsapp_integrations.coexistence_status
+         END,
+         is_on_biz_app = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN NULL
+           ELSE whatsapp_integrations.is_on_biz_app
+         END,
+         platform_type = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN NULL
+           ELSE whatsapp_integrations.platform_type
+         END,
+         sync_deadline_at = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN NULL
+           ELSE whatsapp_integrations.sync_deadline_at
+         END,
+         contacts_sync_status = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN 'not_started'
+           ELSE whatsapp_integrations.contacts_sync_status
+         END,
+         contacts_sync_request_id = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN NULL
+           ELSE whatsapp_integrations.contacts_sync_request_id
+         END,
+         history_sync_consented = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN false
+           ELSE whatsapp_integrations.history_sync_consented
+         END,
+         history_sync_status = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN 'not_requested'
+           ELSE whatsapp_integrations.history_sync_status
+         END,
+         history_sync_request_id = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN NULL
+           ELSE whatsapp_integrations.history_sync_request_id
+         END,
+         history_sync_progress = CASE
+           WHEN whatsapp_integrations.status = 'revoked' THEN 0
+           ELSE whatsapp_integrations.history_sync_progress
+         END,
          access_token_ciphertext = EXCLUDED.access_token_ciphertext,
          token_iv = EXCLUDED.token_iv,
          token_auth_tag = EXCLUDED.token_auth_tag,
@@ -479,6 +680,9 @@ export class PostgresBackendPersistence implements BackendPersistence {
            t.ai_model,
            wi.waba_id,
            wi.phone_number_id,
+           wi.display_phone_number,
+           wi.onboarding_method,
+           wi.coexistence_confirmed,
            wi.access_token_ciphertext,
            wi.token_iv,
            wi.token_auth_tag,
@@ -505,6 +709,9 @@ export class PostgresBackendPersistence implements BackendPersistence {
            t.ai_model,
            wi.waba_id,
            wi.phone_number_id,
+           wi.display_phone_number,
+           wi.onboarding_method,
+           wi.coexistence_confirmed,
            wi.access_token_ciphertext,
            wi.token_iv,
            wi.token_auth_tag,
@@ -555,6 +762,9 @@ export class PostgresBackendPersistence implements BackendPersistence {
       aiModel: row.ai_model ?? undefined,
       wabaId: row.waba_id ?? undefined,
       phoneNumberId: row.phone_number_id,
+      displayPhoneNumber: row.display_phone_number ?? undefined,
+      onboardingMethod: row.onboarding_method ?? undefined,
+      coexistenceConfirmed: Boolean(row.coexistence_confirmed),
       status: row.status,
       tokenType: row.token_type,
       expiresAt:
@@ -581,12 +791,30 @@ export class PostgresBackendPersistence implements BackendPersistence {
       tenant_name: string;
       status: IntegrationStatus;
       onboarding_method: OnboardingMethod;
+      coexistence_confirmed: boolean;
+      coexistence_status: CoexistenceStatus;
+      is_on_biz_app: boolean | null;
+      platform_type: string | null;
       business_name: string | null;
       business_portfolio_id: string | null;
       waba_id: string | null;
       phone_number_id: string | null;
       display_phone_number: string | null;
       webhook_subscribed: boolean;
+      sync_deadline_at: string | Date | null;
+      contacts_sync_status: ContactsSyncStatus;
+      contacts_sync_request_id: string | null;
+      contacts_sync_requested_at: string | Date | null;
+      contacts_sync_completed_at: string | Date | null;
+      history_sync_consented: boolean;
+      history_sync_status: HistorySyncStatus;
+      history_sync_request_id: string | null;
+      history_sync_progress: number;
+      history_sync_phase: number | null;
+      history_sync_chunk_order: number | null;
+      history_sync_requested_at: string | Date | null;
+      history_sync_completed_at: string | Date | null;
+      last_sync_error: string | null;
       token_type: string;
       expires_at: string | Date | null;
       created_at: string | Date;
@@ -598,12 +826,30 @@ export class PostgresBackendPersistence implements BackendPersistence {
          t.name AS tenant_name,
          wi.status,
          wi.onboarding_method,
+         wi.coexistence_confirmed,
+         wi.coexistence_status,
+         wi.is_on_biz_app,
+         wi.platform_type,
          wi.business_name,
          wi.business_portfolio_id,
          wi.waba_id,
          wi.phone_number_id,
          wi.display_phone_number,
          wi.webhook_subscribed,
+         wi.sync_deadline_at,
+         wi.contacts_sync_status,
+         wi.contacts_sync_request_id,
+         wi.contacts_sync_requested_at,
+         wi.contacts_sync_completed_at,
+         wi.history_sync_consented,
+         wi.history_sync_status,
+         wi.history_sync_request_id,
+         wi.history_sync_progress,
+         wi.history_sync_phase,
+         wi.history_sync_chunk_order,
+         wi.history_sync_requested_at,
+         wi.history_sync_completed_at,
+         wi.last_sync_error,
          wi.token_type,
          wi.expires_at,
          wi.created_at,
@@ -620,7 +866,7 @@ export class PostgresBackendPersistence implements BackendPersistence {
       return null;
     }
 
-    const toIso = (v: string | Date | null): string | undefined => {
+    const toIso = (v: string | Date | null | undefined): string | undefined => {
       if (!v) return undefined;
       return v instanceof Date ? v.toISOString() : v;
     };
@@ -631,17 +877,347 @@ export class PostgresBackendPersistence implements BackendPersistence {
       tenantName: row.tenant_name,
       status: row.status,
       onboardingMethod: row.onboarding_method ?? 'oauth',
+      coexistenceConfirmed: Boolean(row.coexistence_confirmed),
+      coexistenceStatus: row.coexistence_status ?? 'not_applicable',
+      isOnBizApp: typeof row.is_on_biz_app === 'boolean' ? row.is_on_biz_app : undefined,
+      platformType: row.platform_type ?? undefined,
       businessName: row.business_name ?? undefined,
       businessPortfolioId: row.business_portfolio_id ?? undefined,
       wabaId: row.waba_id ?? undefined,
       phoneNumberId: row.phone_number_id ?? undefined,
       displayPhoneNumber: row.display_phone_number ?? undefined,
       webhookSubscribed: Boolean(row.webhook_subscribed),
+      syncDeadlineAt: toIso(row.sync_deadline_at),
+      contactsSyncStatus: row.contacts_sync_status ?? 'not_started',
+      contactsSyncRequestId: row.contacts_sync_request_id ?? undefined,
+      contactsSyncRequestedAt: toIso(row.contacts_sync_requested_at),
+      contactsSyncCompletedAt: toIso(row.contacts_sync_completed_at),
+      historySyncConsented: Boolean(row.history_sync_consented),
+      historySyncStatus: row.history_sync_status ?? 'not_requested',
+      historySyncRequestId: row.history_sync_request_id ?? undefined,
+      historySyncProgress: Number.isFinite(row.history_sync_progress) ? row.history_sync_progress : 0,
+      historySyncPhase: row.history_sync_phase ?? undefined,
+      historySyncChunkOrder: row.history_sync_chunk_order ?? undefined,
+      historySyncRequestedAt: toIso(row.history_sync_requested_at),
+      historySyncCompletedAt: toIso(row.history_sync_completed_at),
+      lastSyncError: row.last_sync_error ?? undefined,
       tokenType: row.token_type,
       expiresAt: toIso(row.expires_at),
       createdAt: toIso(row.created_at) ?? new Date().toISOString(),
       updatedAt: toIso(row.updated_at) ?? new Date().toISOString(),
     };
+  }
+
+  public async getIntegrationSyncContext(
+    tenantId: string
+  ): Promise<IntegrationSyncContext | null> {
+    const res = await this.db.query<{
+      integration_id: string;
+      tenant_id: string;
+      status: IntegrationStatus;
+      onboarding_method: OnboardingMethod;
+      coexistence_confirmed: boolean;
+      coexistence_status: CoexistenceStatus;
+      is_on_biz_app: boolean | null;
+      platform_type: string | null;
+      waba_id: string | null;
+      phone_number_id: string | null;
+      display_phone_number: string | null;
+      sync_deadline_at: string | Date | null;
+      contacts_sync_status: ContactsSyncStatus;
+      contacts_sync_request_id: string | null;
+      history_sync_consented: boolean;
+      history_sync_status: HistorySyncStatus;
+      history_sync_request_id: string | null;
+      access_token_ciphertext: string;
+      token_iv: string;
+      token_auth_tag: string;
+    }>(
+      `SELECT
+         id AS integration_id,
+         tenant_id,
+         status,
+         onboarding_method,
+         coexistence_confirmed,
+         coexistence_status,
+         is_on_biz_app,
+         platform_type,
+         waba_id,
+         phone_number_id,
+         display_phone_number,
+         sync_deadline_at,
+         contacts_sync_status,
+         contacts_sync_request_id,
+         history_sync_consented,
+         history_sync_status,
+         history_sync_request_id,
+         access_token_ciphertext,
+         token_iv,
+         token_auth_tag
+       FROM whatsapp_integrations
+       WHERE tenant_id = $1 AND provider = 'meta_whatsapp'
+       LIMIT 1`,
+      [tenantId]
+    );
+
+    const row = res.rows[0];
+    if (!row) {
+      return null;
+    }
+
+    let accessToken: string | undefined;
+    if (
+      row.status !== 'revoked' &&
+      this.encryptionKeyBytes &&
+      row.access_token_ciphertext &&
+      row.access_token_ciphertext !== 'revoked' &&
+      row.token_iv &&
+      row.token_auth_tag
+    ) {
+      try {
+        accessToken = decryptSecret(
+          {
+            ciphertext: row.access_token_ciphertext,
+            iv: row.token_iv,
+            authTag: row.token_auth_tag,
+          },
+          this.encryptionKeyBytes,
+          { aad: buildTokenAad('meta_whatsapp', row.tenant_id) }
+        );
+      } catch {
+        accessToken = undefined;
+      }
+    }
+
+    return {
+      integrationId: row.integration_id,
+      tenantId: row.tenant_id,
+      status: row.status,
+      onboardingMethod: row.onboarding_method ?? 'oauth',
+      coexistenceConfirmed: Boolean(row.coexistence_confirmed),
+      coexistenceStatus: row.coexistence_status ?? 'not_applicable',
+      isOnBizApp: typeof row.is_on_biz_app === 'boolean' ? row.is_on_biz_app : undefined,
+      platformType: row.platform_type ?? undefined,
+      wabaId: row.waba_id ?? undefined,
+      phoneNumberId: row.phone_number_id ?? undefined,
+      displayPhoneNumber: row.display_phone_number ?? undefined,
+      syncDeadlineAt:
+        row.sync_deadline_at instanceof Date
+          ? row.sync_deadline_at.toISOString()
+          : (row.sync_deadline_at ?? undefined),
+      contactsSyncStatus: row.contacts_sync_status ?? 'not_started',
+      contactsSyncRequestId: row.contacts_sync_request_id ?? undefined,
+      historySyncConsented: Boolean(row.history_sync_consented),
+      historySyncStatus: row.history_sync_status ?? 'not_requested',
+      historySyncRequestId: row.history_sync_request_id ?? undefined,
+      accessToken,
+    };
+  }
+
+  public async updateCoexistenceState(
+    tenantId: string,
+    update: CoexistenceStateUpdate
+  ): Promise<WhatsAppIntegrationSummary | null> {
+    await this.db.query(
+      `UPDATE whatsapp_integrations
+       SET onboarding_method = COALESCE($2, onboarding_method),
+           coexistence_confirmed = $3,
+           coexistence_status = $4,
+           is_on_biz_app = $5,
+           platform_type = $6,
+           display_phone_number = COALESCE($7, display_phone_number),
+           business_name = COALESCE($8, business_name),
+           sync_deadline_at = COALESCE($9::timestamptz, sync_deadline_at),
+           updated_at = now()
+       WHERE tenant_id = $1 AND provider = 'meta_whatsapp'`,
+      [
+        tenantId,
+        update.onboardingMethod ?? null,
+        update.coexistenceConfirmed,
+        update.coexistenceStatus,
+        update.isOnBizApp ?? null,
+        update.platformType ?? null,
+        update.displayPhoneNumber ?? null,
+        update.businessName ?? null,
+        update.syncDeadlineAt ?? null,
+      ]
+    );
+    return this.getIntegrationSummary(tenantId);
+  }
+
+  public async recordSmbSyncAttempt(
+    tenantId: string,
+    update: SmbSyncAttemptUpdate
+  ): Promise<WhatsAppIntegrationSummary | null> {
+    await this.db.query(
+      `UPDATE whatsapp_integrations
+       SET contacts_sync_status = COALESCE($2, contacts_sync_status),
+           contacts_sync_request_id = COALESCE($3, contacts_sync_request_id),
+           contacts_sync_requested_at = COALESCE($4::timestamptz, contacts_sync_requested_at),
+           contacts_sync_completed_at = COALESCE($5::timestamptz, contacts_sync_completed_at),
+           history_sync_consented = COALESCE($6, history_sync_consented),
+           history_sync_status = COALESCE($7, history_sync_status),
+           history_sync_request_id = COALESCE($8, history_sync_request_id),
+           history_sync_requested_at = COALESCE($9::timestamptz, history_sync_requested_at),
+           history_sync_completed_at = COALESCE($10::timestamptz, history_sync_completed_at),
+           last_sync_error = $11,
+           updated_at = now()
+       WHERE tenant_id = $1 AND provider = 'meta_whatsapp'`,
+      [
+        tenantId,
+        update.contactsSyncStatus ?? null,
+        update.contactsSyncRequestId ?? null,
+        update.contactsSyncRequestedAt ?? null,
+        update.contactsSyncCompletedAt ?? null,
+        update.historySyncConsented ?? null,
+        update.historySyncStatus ?? null,
+        update.historySyncRequestId ?? null,
+        update.historySyncRequestedAt ?? null,
+        update.historySyncCompletedAt ?? null,
+        update.lastSyncError ?? null,
+      ]
+    );
+    return this.getIntegrationSummary(tenantId);
+  }
+
+  public async recordHistoryChunkProgress(
+    tenantId: string,
+    update: HistoryChunkProgressUpdate
+  ): Promise<void> {
+    const normalizedProgress =
+      typeof update.progress === 'number' && Number.isFinite(update.progress)
+        ? Math.min(Math.max(Math.trunc(update.progress), 0), 100)
+        : null;
+    const isComplete = normalizedProgress !== null && normalizedProgress >= 100;
+
+    await this.db.query(
+      `UPDATE whatsapp_integrations
+       SET history_sync_progress = COALESCE(GREATEST(history_sync_progress, $2), history_sync_progress),
+           history_sync_phase = COALESCE($3, history_sync_phase),
+           history_sync_chunk_order = COALESCE($4, history_sync_chunk_order),
+           history_sync_status = CASE
+             WHEN $5 THEN 'completed'
+             ELSE 'in_progress'
+           END,
+           history_sync_completed_at = CASE
+             WHEN $5 THEN COALESCE(history_sync_completed_at, now())
+             ELSE history_sync_completed_at
+           END,
+           updated_at = now()
+       WHERE tenant_id = $1 AND provider = 'meta_whatsapp'`,
+      [
+        tenantId,
+        normalizedProgress,
+        update.phase ?? null,
+        update.chunkOrder ?? null,
+        isComplete,
+      ]
+    );
+  }
+
+  public async upsertSyncedContact(input: SyncedContactInput): Promise<void> {
+    if (input.syncAction.toLowerCase() === 'remove' || input.syncAction.toLowerCase() === 'delete') {
+      await this.db.query(
+        `DELETE FROM whatsapp_contacts
+         WHERE tenant_id = $1 AND phone_number_id = $2 AND contact_key = $3`,
+        [input.tenantId, input.phoneNumberId, input.contactKey]
+      );
+    } else {
+      await this.db.query(
+        `INSERT INTO whatsapp_contacts (
+           tenant_id, phone_number_id, contact_key, contact_wa_id,
+           bsuid, parent_bsuid, full_name, first_name, username, sync_action, last_synced_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+         ON CONFLICT (tenant_id, phone_number_id, contact_key) DO UPDATE SET
+           contact_wa_id = COALESCE(EXCLUDED.contact_wa_id, whatsapp_contacts.contact_wa_id),
+           bsuid = COALESCE(EXCLUDED.bsuid, whatsapp_contacts.bsuid),
+           parent_bsuid = COALESCE(EXCLUDED.parent_bsuid, whatsapp_contacts.parent_bsuid),
+           full_name = COALESCE(EXCLUDED.full_name, whatsapp_contacts.full_name),
+           first_name = COALESCE(EXCLUDED.first_name, whatsapp_contacts.first_name),
+           username = COALESCE(EXCLUDED.username, whatsapp_contacts.username),
+           sync_action = EXCLUDED.sync_action,
+           last_synced_at = now(),
+           updated_at = now()`,
+        [
+          input.tenantId,
+          input.phoneNumberId,
+          input.contactKey,
+          input.contactWaId ?? null,
+          input.bsuid ?? null,
+          input.parentBsuid ?? null,
+          input.fullName ?? null,
+          input.firstName ?? null,
+          input.username ?? null,
+          input.syncAction,
+        ]
+      );
+    }
+
+    await this.db.query(
+      `UPDATE whatsapp_integrations
+       SET contacts_sync_status = 'completed',
+           contacts_sync_completed_at = COALESCE(contacts_sync_completed_at, now()),
+           updated_at = now()
+       WHERE tenant_id = $1 AND provider = 'meta_whatsapp'`,
+      [input.tenantId]
+    );
+  }
+
+  public async applyAccountUpdateLifecycle(input: AccountUpdateLifecycleInput): Promise<void> {
+    const evt = input.event.toUpperCase();
+    const target = input.phoneNumberId ?? input.wabaId;
+    if (!target) return;
+
+    const whereClause = input.phoneNumberId
+      ? "phone_number_id = $1 AND provider = 'meta_whatsapp'"
+      : "waba_id = $1 AND provider = 'meta_whatsapp'";
+
+    if (evt === 'PARTNER_REMOVED' || evt === 'PARTNER_APP_UNINSTALLED') {
+      await this.db.query(
+        `UPDATE whatsapp_integrations
+         SET status = 'revoked',
+             coexistence_confirmed = false,
+             coexistence_status = 'disconnected',
+             webhook_subscribed = false,
+             last_sync_error = COALESCE($2, last_sync_error),
+             updated_at = now()
+         WHERE ${whereClause}`,
+        [target, input.reason ?? evt]
+      );
+      return;
+    }
+
+    if (evt === 'ACCOUNT_OFFBOARDED') {
+      await this.db.query(
+        `UPDATE whatsapp_integrations
+         SET coexistence_confirmed = false,
+             coexistence_status = 'offboarded',
+             last_sync_error = COALESCE($2, last_sync_error),
+             updated_at = now()
+         WHERE ${whereClause}`,
+        [target, input.reason ?? evt]
+      );
+      return;
+    }
+
+    if (evt === 'ACCOUNT_RECONNECTED' || evt === 'PARTNER_APP_INSTALLED') {
+      await this.db.query(
+        `UPDATE whatsapp_integrations
+         SET coexistence_status = CASE
+               WHEN onboarding_method = 'coexistence' OR is_on_biz_app = true THEN 'connected'
+               ELSE coexistence_status
+             END,
+             coexistence_confirmed = CASE
+               WHEN is_on_biz_app = true THEN true
+               ELSE coexistence_confirmed
+             END,
+             last_sync_error = NULL,
+             updated_at = now()
+         WHERE ${whereClause}`,
+        [target]
+      );
+    }
   }
 
   public async getRevocableIntegrationContext(
@@ -715,6 +1291,8 @@ export class PostgresBackendPersistence implements BackendPersistence {
     await this.db.query(
       `UPDATE whatsapp_integrations
        SET status = 'revoked',
+           coexistence_confirmed = false,
+           coexistence_status = 'disconnected',
            webhook_subscribed = false,
            access_token_ciphertext = 'revoked',
            token_iv = 'revoked',
@@ -867,6 +1445,49 @@ export class PostgresBackendPersistence implements BackendPersistence {
        WHERE outbound_message_id = $1`,
       [outboundMessageId, status]
     );
+  }
+
+  /**
+   * Logs non-reply WhatsApp Business App echoes and historical backfill messages
+   * so they are durably deduplicated without entering AI reply generation.
+   */
+  public async recordNonReplyMessage(
+    input: NonReplyMessageInput
+  ): Promise<{ inserted: boolean; logId?: number }> {
+    const recipientHash = hashPiiIdentifier(
+      input.peerWaId ?? input.inboundMessageId,
+      this.encryptionKeyBytes
+    );
+    const res = await this.db.query<{ id: number | string }>(
+      `INSERT INTO message_logs (
+         tenant_id, webhook_event_id, phone_number_id,
+         inbound_message_id, inbound_message_type, recipient_hash,
+         message_source, reply_status
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (tenant_id, inbound_message_id) DO NOTHING
+       RETURNING id`,
+      [
+        input.tenantId,
+        input.webhookEventId ?? null,
+        input.phoneNumberId,
+        input.inboundMessageId,
+        input.inboundMessageType,
+        recipientHash,
+        input.messageSource,
+        input.replyStatus,
+      ]
+    );
+
+    if ((res.rowCount ?? res.rows.length) === 0) {
+      return { inserted: false };
+    }
+
+    const rawId = res.rows[0]?.id;
+    return {
+      inserted: true,
+      logId: rawId !== undefined ? Number(rawId) : undefined,
+    };
   }
 }
 

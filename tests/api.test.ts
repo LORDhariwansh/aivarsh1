@@ -18,7 +18,10 @@ import {
 } from '../lib/crypto.js';
 import { resolvePostgresConnectionOptions, type PgQueryable } from '../lib/db/pool.js';
 import { InMemoryRateLimitStore } from '../lib/rateLimit.js';
-import { createSignedOAuthState } from '../lib/security.js';
+import {
+  createSignedOAuthState,
+  createSignedTenantSessionToken,
+} from '../lib/security.js';
 import { PostgresBackendPersistence } from '../lib/storage.js';
 import type { QueuedMessageJob } from '../lib/whatsapp/queue.js';
 
@@ -98,6 +101,24 @@ class MockPostgresDb implements PgQueryable {
       business_name: string | null;
       webhook_subscribed: boolean;
       onboarding_method: string;
+      coexistence_confirmed: boolean;
+      coexistence_status: string;
+      is_on_biz_app: boolean | null;
+      platform_type: string | null;
+      sync_deadline_at: string | null;
+      contacts_sync_status: string;
+      contacts_sync_request_id: string | null;
+      contacts_sync_requested_at: string | null;
+      contacts_sync_completed_at: string | null;
+      history_sync_consented: boolean;
+      history_sync_status: string;
+      history_sync_request_id: string | null;
+      history_sync_progress: number;
+      history_sync_phase: number | null;
+      history_sync_chunk_order: number | null;
+      history_sync_requested_at: string | null;
+      history_sync_completed_at: string | null;
+      last_sync_error: string | null;
       access_token_ciphertext: string;
       token_iv: string;
       token_auth_tag: string;
@@ -108,6 +129,22 @@ class MockPostgresDb implements PgQueryable {
       status: string;
       created_at: number;
       updated_at: number;
+    }
+  >();
+
+  public readonly contacts = new Map<
+    string,
+    {
+      tenant_id: string;
+      phone_number_id: string;
+      contact_key: string;
+      contact_wa_id: string | null;
+      bsuid: string | null;
+      parent_bsuid: string | null;
+      full_name: string | null;
+      first_name: string | null;
+      username: string | null;
+      sync_action: string;
     }
   >();
 
@@ -129,6 +166,7 @@ class MockPostgresDb implements PgQueryable {
     inbound_message_id: string;
     inbound_message_type: string;
     recipient_hash: string;
+    message_source?: string;
     reply_status: string;
     outbound_message_id: string | null;
     outbound_delivery_status: string | null;
@@ -296,6 +334,24 @@ class MockPostgresDb implements PgQueryable {
         business_name: resolvedBusinessName,
         webhook_subscribed: resolvedSub,
         onboarding_method: onboardingMethod,
+        coexistence_confirmed: wasRevoked ? false : (prev?.coexistence_confirmed ?? false),
+        coexistence_status: wasRevoked ? 'not_applicable' : (prev?.coexistence_status ?? 'not_applicable'),
+        is_on_biz_app: wasRevoked ? null : (prev?.is_on_biz_app ?? null),
+        platform_type: wasRevoked ? null : (prev?.platform_type ?? null),
+        sync_deadline_at: wasRevoked ? null : (prev?.sync_deadline_at ?? null),
+        contacts_sync_status: wasRevoked ? 'not_started' : (prev?.contacts_sync_status ?? 'not_started'),
+        contacts_sync_request_id: wasRevoked ? null : (prev?.contacts_sync_request_id ?? null),
+        contacts_sync_requested_at: wasRevoked ? null : (prev?.contacts_sync_requested_at ?? null),
+        contacts_sync_completed_at: wasRevoked ? null : (prev?.contacts_sync_completed_at ?? null),
+        history_sync_consented: wasRevoked ? false : (prev?.history_sync_consented ?? false),
+        history_sync_status: wasRevoked ? 'not_requested' : (prev?.history_sync_status ?? 'not_requested'),
+        history_sync_request_id: wasRevoked ? null : (prev?.history_sync_request_id ?? null),
+        history_sync_progress: wasRevoked ? 0 : (prev?.history_sync_progress ?? 0),
+        history_sync_phase: wasRevoked ? null : (prev?.history_sync_phase ?? null),
+        history_sync_chunk_order: wasRevoked ? null : (prev?.history_sync_chunk_order ?? null),
+        history_sync_requested_at: wasRevoked ? null : (prev?.history_sync_requested_at ?? null),
+        history_sync_completed_at: wasRevoked ? null : (prev?.history_sync_completed_at ?? null),
+        last_sync_error: wasRevoked ? null : (prev?.last_sync_error ?? null),
         access_token_ciphertext: ciphertext,
         token_iv: iv,
         token_auth_tag: authTag,
@@ -339,16 +395,70 @@ class MockPostgresDb implements PgQueryable {
             tenant_name: t.name,
             status: wi.status,
             onboarding_method: wi.onboarding_method,
+            coexistence_confirmed: wi.coexistence_confirmed,
+            coexistence_status: wi.coexistence_status,
+            is_on_biz_app: wi.is_on_biz_app,
+            platform_type: wi.platform_type,
             business_name: wi.business_name,
             business_portfolio_id: wi.business_portfolio_id,
             waba_id: wi.waba_id,
             phone_number_id: wi.phone_number_id,
             display_phone_number: wi.display_phone_number,
             webhook_subscribed: wi.webhook_subscribed,
+            sync_deadline_at: wi.sync_deadline_at,
+            contacts_sync_status: wi.contacts_sync_status,
+            contacts_sync_request_id: wi.contacts_sync_request_id,
+            contacts_sync_requested_at: wi.contacts_sync_requested_at,
+            contacts_sync_completed_at: wi.contacts_sync_completed_at,
+            history_sync_consented: wi.history_sync_consented,
+            history_sync_status: wi.history_sync_status,
+            history_sync_request_id: wi.history_sync_request_id,
+            history_sync_progress: wi.history_sync_progress,
+            history_sync_phase: wi.history_sync_phase,
+            history_sync_chunk_order: wi.history_sync_chunk_order,
+            history_sync_requested_at: wi.history_sync_requested_at,
+            history_sync_completed_at: wi.history_sync_completed_at,
+            last_sync_error: wi.last_sync_error,
             token_type: wi.token_type,
             expires_at: wi.expires_at,
             created_at: new Date(wi.created_at).toISOString(),
             updated_at: new Date(wi.updated_at).toISOString(),
+          } as unknown as R,
+        ],
+        rowCount: 1,
+      };
+    }
+
+    if (
+      sql.includes('FROM whatsapp_integrations WHERE tenant_id = $1 AND provider =') &&
+      sql.includes('coexistence_confirmed')
+    ) {
+      const [tenantId] = values as [string];
+      const wi = this.integrations.get(`${tenantId}:meta_whatsapp`);
+      if (!wi) return { rows: [], rowCount: 0 };
+      return {
+        rows: [
+          {
+            integration_id: wi.id,
+            tenant_id: wi.tenant_id,
+            status: wi.status,
+            onboarding_method: wi.onboarding_method,
+            coexistence_confirmed: wi.coexistence_confirmed,
+            coexistence_status: wi.coexistence_status,
+            is_on_biz_app: wi.is_on_biz_app,
+            platform_type: wi.platform_type,
+            waba_id: wi.waba_id,
+            phone_number_id: wi.phone_number_id,
+            display_phone_number: wi.display_phone_number,
+            sync_deadline_at: wi.sync_deadline_at,
+            contacts_sync_status: wi.contacts_sync_status,
+            contacts_sync_request_id: wi.contacts_sync_request_id,
+            history_sync_consented: wi.history_sync_consented,
+            history_sync_status: wi.history_sync_status,
+            history_sync_request_id: wi.history_sync_request_id,
+            access_token_ciphertext: wi.access_token_ciphertext,
+            token_iv: wi.token_iv,
+            token_auth_tag: wi.token_auth_tag,
           } as unknown as R,
         ],
         rowCount: 1,
@@ -376,19 +486,225 @@ class MockPostgresDb implements PgQueryable {
       };
     }
 
-    if (sql.startsWith("UPDATE whatsapp_integrations SET status = 'revoked'")) {
-      const [tenantId] = values as [string];
+    if (sql.startsWith('UPDATE whatsapp_integrations SET onboarding_method = COALESCE($2')) {
+      const [
+        tenantId,
+        onboardingMethod,
+        coexistenceConfirmed,
+        coexistenceStatus,
+        isOnBizApp,
+        platformType,
+        displayPhoneNumber,
+        businessName,
+        syncDeadlineAt,
+      ] = values as [
+        string,
+        string | null,
+        boolean,
+        string,
+        boolean | null,
+        string | null,
+        string | null,
+        string | null,
+        string | null,
+      ];
       const wi = this.integrations.get(`${tenantId}:meta_whatsapp`);
       if (wi) {
-        wi.status = 'revoked';
-        wi.webhook_subscribed = false;
-        wi.access_token_ciphertext = 'revoked';
-        wi.token_iv = 'revoked';
-        wi.token_auth_tag = 'revoked';
-        wi.expires_at = null;
+        if (onboardingMethod) wi.onboarding_method = onboardingMethod;
+        wi.coexistence_confirmed = coexistenceConfirmed;
+        wi.coexistence_status = coexistenceStatus;
+        wi.is_on_biz_app = isOnBizApp;
+        wi.platform_type = platformType;
+        if (displayPhoneNumber) wi.display_phone_number = displayPhoneNumber;
+        if (businessName) wi.business_name = businessName;
+        if (syncDeadlineAt) wi.sync_deadline_at = syncDeadlineAt;
         wi.updated_at = Date.now();
       }
       return { rows: [], rowCount: wi ? 1 : 0 };
+    }
+
+    if (sql.startsWith('UPDATE whatsapp_integrations SET contacts_sync_status = COALESCE($2')) {
+      const [
+        tenantId,
+        contactsSyncStatus,
+        contactsSyncRequestId,
+        contactsSyncRequestedAt,
+        contactsSyncCompletedAt,
+        historySyncConsented,
+        historySyncStatus,
+        historySyncRequestId,
+        historySyncRequestedAt,
+        historySyncCompletedAt,
+        lastSyncError,
+      ] = values as [
+        string,
+        string | null,
+        string | null,
+        string | null,
+        string | null,
+        boolean | null,
+        string | null,
+        string | null,
+        string | null,
+        string | null,
+        string | null,
+      ];
+      const wi = this.integrations.get(`${tenantId}:meta_whatsapp`);
+      if (wi) {
+        if (contactsSyncStatus) wi.contacts_sync_status = contactsSyncStatus;
+        if (contactsSyncRequestId) wi.contacts_sync_request_id = contactsSyncRequestId;
+        if (contactsSyncRequestedAt) wi.contacts_sync_requested_at = contactsSyncRequestedAt;
+        if (contactsSyncCompletedAt) wi.contacts_sync_completed_at = contactsSyncCompletedAt;
+        if (historySyncConsented !== null) wi.history_sync_consented = historySyncConsented;
+        if (historySyncStatus) wi.history_sync_status = historySyncStatus;
+        if (historySyncRequestId) wi.history_sync_request_id = historySyncRequestId;
+        if (historySyncRequestedAt) wi.history_sync_requested_at = historySyncRequestedAt;
+        if (historySyncCompletedAt) wi.history_sync_completed_at = historySyncCompletedAt;
+        wi.last_sync_error = lastSyncError;
+        wi.updated_at = Date.now();
+      }
+      return { rows: [], rowCount: wi ? 1 : 0 };
+    }
+
+    if (sql.startsWith('UPDATE whatsapp_integrations SET history_sync_progress = COALESCE')) {
+      const [tenantId, progress, phase, chunkOrder, isComplete] = values as [
+        string,
+        number | null,
+        number | null,
+        number | null,
+        boolean,
+      ];
+      const wi = this.integrations.get(`${tenantId}:meta_whatsapp`);
+      if (wi) {
+        if (progress !== null) wi.history_sync_progress = Math.max(wi.history_sync_progress, progress);
+        if (phase !== null) wi.history_sync_phase = phase;
+        if (chunkOrder !== null) wi.history_sync_chunk_order = chunkOrder;
+        wi.history_sync_status = isComplete ? 'completed' : 'in_progress';
+        if (isComplete && !wi.history_sync_completed_at) {
+          wi.history_sync_completed_at = new Date().toISOString();
+        }
+        wi.updated_at = Date.now();
+      }
+      return { rows: [], rowCount: wi ? 1 : 0 };
+    }
+
+    if (sql.startsWith('DELETE FROM whatsapp_contacts')) {
+      const [tenantId, phoneNumberId, contactKey] = values as [string, string, string];
+      this.contacts.delete(`${tenantId}:${phoneNumberId}:${contactKey}`);
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (sql.startsWith('INSERT INTO whatsapp_contacts')) {
+      const [
+        tenantId,
+        phoneNumberId,
+        contactKey,
+        contactWaId,
+        bsuid,
+        parentBsuid,
+        fullName,
+        firstName,
+        username,
+        syncAction,
+      ] = values as [
+        string,
+        string,
+        string,
+        string | null,
+        string | null,
+        string | null,
+        string | null,
+        string | null,
+        string | null,
+        string,
+      ];
+      this.contacts.set(`${tenantId}:${phoneNumberId}:${contactKey}`, {
+        tenant_id: tenantId,
+        phone_number_id: phoneNumberId,
+        contact_key: contactKey,
+        contact_wa_id: contactWaId,
+        bsuid,
+        parent_bsuid: parentBsuid,
+        full_name: fullName,
+        first_name: firstName,
+        username,
+        sync_action: syncAction,
+      });
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (sql.startsWith("UPDATE whatsapp_integrations SET contacts_sync_status = 'completed'")) {
+      const [tenantId] = values as [string];
+      const wi = this.integrations.get(`${tenantId}:meta_whatsapp`);
+      if (wi) {
+        wi.contacts_sync_status = 'completed';
+        wi.contacts_sync_completed_at = wi.contacts_sync_completed_at ?? new Date().toISOString();
+        wi.updated_at = Date.now();
+      }
+      return { rows: [], rowCount: wi ? 1 : 0 };
+    }
+
+    if (sql.startsWith("UPDATE whatsapp_integrations SET status = 'revoked', coexistence_confirmed = false, coexistence_status = 'disconnected'")) {
+      const [target, reason] = values as [string, string?];
+      const byTenant = sql.includes('tenant_id = $1');
+      const byPhone = sql.includes('phone_number_id = $1');
+      for (const wi of this.integrations.values()) {
+        const matched = byTenant
+          ? wi.tenant_id === target
+          : byPhone
+          ? wi.phone_number_id === target
+          : wi.waba_id === target;
+        if (matched) {
+          wi.status = 'revoked';
+          wi.coexistence_confirmed = false;
+          wi.coexistence_status = 'disconnected';
+          wi.webhook_subscribed = false;
+          if (reason) wi.last_sync_error = reason;
+          if (sql.includes("access_token_ciphertext = 'revoked'")) {
+            wi.access_token_ciphertext = 'revoked';
+            wi.token_iv = 'revoked';
+            wi.token_auth_tag = 'revoked';
+            wi.expires_at = null;
+          }
+          wi.updated_at = Date.now();
+          return { rows: [], rowCount: 1 };
+        }
+      }
+      return { rows: [], rowCount: 0 };
+    }
+
+    if (sql.startsWith('UPDATE whatsapp_integrations SET coexistence_confirmed = false')) {
+      const [target, reason] = values as [string, string?];
+      const byPhone = sql.includes('phone_number_id = $1');
+      for (const wi of this.integrations.values()) {
+        if ((byPhone ? wi.phone_number_id : wi.waba_id) === target) {
+          wi.coexistence_confirmed = false;
+          wi.coexistence_status = 'offboarded';
+          if (reason) wi.last_sync_error = reason;
+          wi.updated_at = Date.now();
+          return { rows: [], rowCount: 1 };
+        }
+      }
+      return { rows: [], rowCount: 0 };
+    }
+
+    if (sql.startsWith('UPDATE whatsapp_integrations SET coexistence_status = CASE')) {
+      const [target] = values as [string];
+      const byPhone = sql.includes('phone_number_id = $1');
+      for (const wi of this.integrations.values()) {
+        if ((byPhone ? wi.phone_number_id : wi.waba_id) === target) {
+          if (wi.onboarding_method === 'coexistence' || wi.is_on_biz_app === true) {
+            wi.coexistence_status = 'connected';
+          }
+          if (wi.is_on_biz_app === true) {
+            wi.coexistence_confirmed = true;
+          }
+          wi.last_sync_error = null;
+          wi.updated_at = Date.now();
+          return { rows: [], rowCount: 1 };
+        }
+      }
+      return { rows: [], rowCount: 0 };
     }
 
     if (sql.includes('FROM whatsapp_integrations wi JOIN tenants t ON t.id = wi.tenant_id')) {
@@ -414,6 +730,9 @@ class MockPostgresDb implements PgQueryable {
         ai_model: t.ai_model,
         waba_id: wi.waba_id,
         phone_number_id: wi.phone_number_id,
+        display_phone_number: wi.display_phone_number,
+        onboarding_method: wi.onboarding_method,
+        coexistence_confirmed: wi.coexistence_confirmed,
         access_token_ciphertext: wi.access_token_ciphertext,
         token_iv: wi.token_iv,
         token_auth_tag: wi.token_auth_tag,
@@ -473,6 +792,46 @@ class MockPostgresDb implements PgQueryable {
     }
 
     if (sql.startsWith('INSERT INTO message_logs')) {
+      if (sql.includes('message_source, reply_status')) {
+        const [
+          tenantId,
+          webhookEventId,
+          phoneNumberId,
+          inboundMessageId,
+          inboundMessageType,
+          recipientHash,
+          messageSource,
+          replyStatus,
+        ] = values as [string, number | null, string, string, string, string, string, string];
+
+        const existing = this.messageLogs.find(
+          (m) => m.tenant_id === tenantId && m.inbound_message_id === inboundMessageId
+        );
+        if (existing) {
+          return { rows: [], rowCount: 0 };
+        }
+        const id = this.nextLogId++;
+        this.messageLogs.push({
+          id,
+          tenant_id: tenantId,
+          webhook_event_id: webhookEventId,
+          phone_number_id: phoneNumberId,
+          inbound_message_id: inboundMessageId,
+          inbound_message_type: inboundMessageType,
+          recipient_hash: recipientHash,
+          message_source: messageSource,
+          reply_status: replyStatus,
+          outbound_message_id: null,
+          outbound_delivery_status: null,
+          gemini_model: null,
+          ai_latency_ms: null,
+          whatsapp_latency_ms: null,
+          error_code: null,
+          error_message: null,
+        });
+        return { rows: [{ id } as unknown as R], rowCount: 1 };
+      }
+
       const [
         tenantId,
         webhookEventId,
@@ -2116,4 +2475,792 @@ test('Embedded Signup discovers WABA ID via debug_token when WA_EMBEDDED_SIGNUP 
   assert.equal(json.integration.phoneNumberId, '554433221100998');
   assert.equal(json.integration.displayPhoneNumber, '+91 90000 12345');
   assert.equal(json.integration.businessName, 'Discovered Clinic');
+});
+
+test('WhatsApp Coexistence end-to-end: v5 FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING, Meta is_on_biz_app/platform_type verification, contacts/history SMB sync, echoes/anti-loop, duplicate protection, and safe disconnection', async () => {
+  const fakeDb = new MockPostgresDb();
+  const persistence = new PostgresBackendPersistence(fakeDb, TEST_ENCRYPTION_KEY_HEX);
+  const envCoex: EnvSource = {
+    ...TEST_ENV,
+    META_APP_ID: '1101283142266396',
+    META_OAUTH_CONFIG_ID: '1827275585242119',
+    META_GRAPH_API_VERSION: 'v26.0',
+  };
+
+  const baseNow = Date.now();
+  const getInit = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_coex', {
+        method: 'GET',
+        headers: { Origin: 'https://www.aivarsh.in' },
+      }),
+      { env: envCoex, persistence, nowMs: baseNow }
+    )
+  );
+  assert.equal(getInit.result.status, 200);
+  const initJson = (await getInit.result.json()) as {
+    embeddedSignup: { stateToken: string; customerSessionToken: string };
+  };
+
+  let registerEndpointCalled = false;
+  let deregisterEndpointCalled = false;
+  let deleteAccountCalled = false;
+  const smbSyncRequests: Array<{ syncType: string; url: string }> = [];
+  let aiReplyCalls = 0;
+  let whatsappReplyCalls = 0;
+
+  const mockCoexFetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+
+    if (url.includes('/register') || url.includes('/deregister')) {
+      if (url.includes('/register')) registerEndpointCalled = true;
+      if (url.includes('/deregister')) deregisterEndpointCalled = true;
+    }
+    if (method === 'DELETE' && url.endsWith('/334455667788990')) {
+      deleteAccountCalled = true;
+    }
+
+    if (url.endsWith('/v26.0/oauth/access_token') && method === 'POST') {
+      return new Response(
+        JSON.stringify({ access_token: 'EAAG_COEXISTENCE_SYSTEM_TOKEN', token_type: 'bearer' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/v26.0/887766554433221?') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          id: '887766554433221',
+          name: 'CareFirst Mobile Clinic',
+          owner_business_info: { id: '556677889900112', name: 'CareFirst Health' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/v26.0/887766554433221/phone_numbers') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: '334455667788990',
+              display_phone_number: '+91 98111 22334',
+              verified_name: 'CareFirst Mobile Clinic',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/v26.0/887766554433221/subscribed_apps') && method === 'POST') {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/v26.0/334455667788990?fields=id') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          id: '334455667788990',
+          display_phone_number: '+91 98111 22334',
+          verified_name: 'CareFirst Mobile Clinic',
+          status: 'CONNECTED',
+          is_on_biz_app: true,
+          platform_type: 'CLOUD_API',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/v26.0/334455667788990/smb_app_data') && method === 'POST') {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as { sync_type?: string };
+      const syncType = payload.sync_type ?? 'unknown';
+      smbSyncRequests.push({ syncType, url });
+      return new Response(
+        JSON.stringify({
+          request_id: `req_${syncType}_001`,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/v26.0/334455667788990/messages') && method === 'POST') {
+      whatsappReplyCalls += 1;
+      return new Response(JSON.stringify({ messages: [{ id: `wamid.coex_out_${whatsappReplyCalls}` }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.endsWith('/v26.0/887766554433221/subscribed_apps') && method === 'DELETE') {
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    if (url.endsWith('/v26.0/me/permissions') && method === 'DELETE') {
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  // 1. Existing WhatsApp Business app onboarding with v5 FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING
+  //    and syncHistoryConsent=false (so contacts sync starts, history sync must NOT start yet)
+  const completeRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': initJson.embeddedSignup.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_coex',
+          code: 'AQD_V5_COEX_CODE_001',
+          state: initJson.embeddedSignup.stateToken,
+          messagingAccountIds: ['887766554433221'],
+          phoneNumberId: '334455667788990',
+          businessPortfolioId: '556677889900112',
+          onboardingEvent: 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING',
+          isOnBizApp: true,
+          syncHistoryConsent: false,
+        }),
+      }),
+      { env: envCoex, persistence, fetchImpl: mockCoexFetch, nowMs: baseNow }
+    )
+  );
+  assert.equal(completeRes.result.status, 200);
+  const completeJson = (await completeRes.result.json()) as {
+    coexistenceConfirmed: boolean;
+    integration: {
+      onboardingMethod: string;
+      coexistenceConfirmed: boolean;
+      coexistenceStatus: string;
+      isOnBizApp: boolean;
+      platformType: string;
+      contactsSyncStatus: string;
+      contactsSyncRequestId: string;
+      historySyncConsented: boolean;
+      historySyncStatus: string;
+      historySyncRequestId?: string;
+    };
+    customerSessionToken: string;
+  };
+  assert.equal(registerEndpointCalled, false);
+  assert.equal(completeJson.coexistenceConfirmed, true);
+  assert.equal(completeJson.integration.onboardingMethod, 'coexistence');
+  assert.equal(completeJson.integration.coexistenceConfirmed, true);
+  assert.equal(completeJson.integration.coexistenceStatus, 'connected');
+  assert.equal(completeJson.integration.isOnBizApp, true);
+  assert.equal(completeJson.integration.platformType, 'CLOUD_API');
+  assert.equal(completeJson.integration.contactsSyncStatus, 'requested');
+  assert.equal(completeJson.integration.contactsSyncRequestId, 'req_smb_app_state_sync_001');
+  assert.equal(completeJson.integration.historySyncConsented, false);
+  assert.equal(completeJson.integration.historySyncStatus, 'declined');
+  assert.equal(completeJson.integration.historySyncRequestId, undefined);
+  assert.equal(smbSyncRequests.length, 1);
+  assert.equal(smbSyncRequests[0].syncType, 'smb_app_state_sync');
+
+  // 2. Customer tries triggering history sync WITHOUT consent -> rejected 400
+  const noConsentSync = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'PATCH',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': completeJson.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_coex',
+          action: 'sync_history',
+          consent: false,
+        }),
+      }),
+      { env: envCoex, persistence, fetchImpl: mockCoexFetch, nowMs: baseNow + 10_000 }
+    )
+  );
+  assert.equal(noConsentSync.result.status, 400);
+
+  // 3. Within 24h window with explicit consent -> starts history sync & blocks second request (one-shot)
+  const consentedHistorySync = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'PATCH',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': completeJson.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_coex',
+          action: 'sync_history',
+          consent: true,
+        }),
+      }),
+      { env: envCoex, persistence, fetchImpl: mockCoexFetch, nowMs: baseNow + 60_000 }
+    )
+  );
+  assert.equal(consentedHistorySync.result.status, 200);
+  const histSyncJson = (await consentedHistorySync.result.json()) as {
+    syncRequestId: string;
+    integration: { historySyncStatus: string; historySyncConsented: boolean };
+  };
+  assert.equal(histSyncJson.syncRequestId, 'req_history_001');
+  assert.equal(histSyncJson.integration.historySyncStatus, 'requested');
+  assert.equal(histSyncJson.integration.historySyncConsented, true);
+
+  const duplicateHistorySync = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'PATCH',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': completeJson.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_coex',
+          action: 'sync_history',
+          consent: true,
+        }),
+      }),
+      { env: envCoex, persistence, fetchImpl: mockCoexFetch, nowMs: baseNow + 120_000 }
+    )
+  );
+  assert.equal(duplicateHistorySync.result.status, 409);
+
+  // 4. Separate expired-window check: fresh session at 25h is blocked by SYNC_WINDOW_EXPIRED (24h limit)
+  const freshExpiredSession = createSignedTenantSessionToken(envCoex.OAUTH_STATE_SECRET!, {
+    tenantId: 'clinic_coex',
+    nowMs: baseNow + 25 * 60 * 60 * 1000,
+  });
+  const expiredHistorySync = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'PATCH',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': freshExpiredSession,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_coex',
+          action: 'sync_history',
+          consent: true,
+        }),
+      }),
+      {
+        env: envCoex,
+        persistence,
+        fetchImpl: mockCoexFetch,
+        nowMs: baseNow + 25 * 60 * 60 * 1000,
+      }
+    )
+  );
+  assert.equal(expiredHistorySync.result.status, 400);
+  assert.equal(((await expiredHistorySync.result.json()) as { error: { code: string } }).error.code, 'SYNC_WINDOW_EXPIRED');
+
+  // Mock Gemini (tracks invocations cleanly — must stay 0 during echoes, history, self-echo!)
+  const coexGemini: GeminiTextGenerator = {
+    async generateReply() {
+      aiReplyCalls += 1;
+      return {
+        replyText: 'Hello from CareFirst AI receptionist! Staff will assist you shortly.',
+        model: 'gemini-4-hydrogen',
+        latencyMs: 90,
+      };
+    },
+  };
+
+  // 5. smb_app_state_sync contact webhook updates contacts & marks contacts_sync_status=completed
+  const contactSyncBody = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: '887766554433221',
+        changes: [
+          {
+            field: 'smb_app_state_sync',
+            value: {
+              messaging_product: 'whatsapp',
+              metadata: { display_phone_number: '919811122334', phone_number_id: '334455667788990' },
+              state_sync: [
+                {
+                  type: 'contact',
+                  action: 'add',
+                  contact: {
+                    full_name: 'Riya Sharma',
+                    first_name: 'Riya',
+                    phone_number: '919822233344',
+                    user_id: 'BSUID_RIYA_001',
+                  },
+                  metadata: { timestamp: '1765410000' },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const contactRes = await captureConsoleOutput(() =>
+    handleWebhook(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hub-Signature-256': signWebhookPayload(contactSyncBody, envCoex.META_APP_SECRET!),
+        },
+        body: contactSyncBody,
+      }),
+      { env: envCoex, persistence, gemini: coexGemini, fetchImpl: mockCoexFetch }
+    )
+  );
+  assert.equal(contactRes.result.status, 200);
+  assert.equal(
+    ((await contactRes.result.json()) as { summary: { receivedStateSyncs: number } }).summary.receivedStateSyncs,
+    1
+  );
+  assert.equal(fakeDb.contacts.get('clinic_coex:334455667788990:BSUID_RIYA_001')?.full_name, 'Riya Sharma');
+  assert.equal(fakeDb.integrations.get('clinic_coex:meta_whatsapp')?.contacts_sync_status, 'completed');
+
+  // 6. history webhook chunk (progress=100) imports past messages WITHOUT triggering Gemini AI replies
+  const historyBody = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: '887766554433221',
+        changes: [
+          {
+            field: 'history',
+            value: {
+              messaging_product: 'whatsapp',
+              metadata: { display_phone_number: '919811122334', phone_number_id: '334455667788990' },
+              history: [
+                {
+                  metadata: { phase: 1, chunk_order: 2, progress: 100 },
+                  threads: [
+                    {
+                      id: '919822233344',
+                      messages: [
+                        {
+                          from: '919822233344',
+                          id: 'wamid.history_msg_001',
+                          timestamp: '1765000000',
+                          type: 'text',
+                          text: { body: 'Past appointment question from last month' },
+                          history_context: { status: 'READ' },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const historyRes = await captureConsoleOutput(() =>
+    handleWebhook(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hub-Signature-256': signWebhookPayload(historyBody, envCoex.META_APP_SECRET!),
+        },
+        body: historyBody,
+      }),
+      { env: envCoex, persistence, gemini: coexGemini, fetchImpl: mockCoexFetch }
+    )
+  );
+  assert.equal(historyRes.result.status, 200);
+  assert.equal(aiReplyCalls, 0);
+  assert.equal(whatsappReplyCalls, 0);
+  assert.equal(fakeDb.integrations.get('clinic_coex:meta_whatsapp')?.history_sync_progress, 100);
+  assert.equal(fakeDb.integrations.get('clinic_coex:meta_whatsapp')?.history_sync_status, 'completed');
+
+  // 7. smb_message_echoes webhook (outbound typed on mobile WhatsApp Business App) must NEVER trigger AI reply loop
+  const echoBody = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: '887766554433221',
+        changes: [
+          {
+            field: 'smb_message_echoes',
+            value: {
+              messaging_product: 'whatsapp',
+              metadata: { display_phone_number: '919811122334', phone_number_id: '334455667788990' },
+              message_echoes: [
+                {
+                  from: '919811122334',
+                  to: '919822233344',
+                  id: 'wamid.app_echo_001',
+                  timestamp: '1765410100',
+                  type: 'text',
+                  text: { body: 'Hi Riya, typed directly from my WhatsApp Business phone!' },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const echoRes = await captureConsoleOutput(() =>
+    handleWebhook(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hub-Signature-256': signWebhookPayload(echoBody, envCoex.META_APP_SECRET!),
+        },
+        body: echoBody,
+      }),
+      { env: envCoex, persistence, gemini: coexGemini, fetchImpl: mockCoexFetch }
+    )
+  );
+  assert.equal(echoRes.result.status, 200);
+  assert.equal(aiReplyCalls, 0);
+  assert.equal(whatsappReplyCalls, 0);
+  const echoLog = fakeDb.messageLogs.find((m) => m.inbound_message_id === 'wamid.app_echo_001');
+  assert.equal(echoLog?.message_source, 'smb_app_echo');
+  assert.equal(echoLog?.reply_status, 'echo_logged');
+
+  // Replaying the exact same smb_message_echoes webhook is durably deduplicated
+  const echoReplay = await captureConsoleOutput(() =>
+    handleWebhook(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hub-Signature-256': signWebhookPayload(echoBody, envCoex.META_APP_SECRET!),
+        },
+        body: echoBody,
+      }),
+      { env: envCoex, persistence, gemini: coexGemini, fetchImpl: mockCoexFetch }
+    )
+  );
+  assert.equal(((await echoReplay.result.json()) as { status: string }).status, 'duplicate_ignored');
+
+  // 8. Inbound `messages` matching business self number is blocked by processor anti-loop guard,
+  //    while real customer inbound message DOES trigger Gemini + WhatsApp Cloud API reply
+  const selfSenderBody = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: '887766554433221',
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              messaging_product: 'whatsapp',
+              metadata: { display_phone_number: '919811122334', phone_number_id: '334455667788990' },
+              messages: [
+                {
+                  from: '919811122334',
+                  id: 'wamid.self_loop_001',
+                  timestamp: '1765410200',
+                  type: 'text',
+                  text: { body: 'Self message' },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const selfRes = await captureConsoleOutput(() =>
+    handleWebhook(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hub-Signature-256': signWebhookPayload(selfSenderBody, envCoex.META_APP_SECRET!),
+        },
+        body: selfSenderBody,
+      }),
+      { env: envCoex, persistence, gemini: coexGemini, fetchImpl: mockCoexFetch }
+    )
+  );
+  assert.equal(selfRes.result.status, 200);
+  assert.equal(aiReplyCalls, 0);
+
+  const realCustomerBody = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: '887766554433221',
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              messaging_product: 'whatsapp',
+              metadata: { display_phone_number: '919811122334', phone_number_id: '334455667788990' },
+              messages: [
+                {
+                  from: '919822233344',
+                  id: 'wamid.customer_coex_001',
+                  timestamp: '1765410300',
+                  type: 'text',
+                  text: { body: 'Do you have consultation hours tomorrow at 10am?' },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const customerRes = await captureConsoleOutput(() =>
+    handleWebhook(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hub-Signature-256': signWebhookPayload(realCustomerBody, envCoex.META_APP_SECRET!),
+        },
+        body: realCustomerBody,
+      }),
+      { env: envCoex, persistence, gemini: coexGemini, fetchImpl: mockCoexFetch }
+    )
+  );
+  assert.equal(customerRes.result.status, 200);
+  assert.equal(aiReplyCalls, 1);
+  assert.equal(whatsappReplyCalls, 1);
+
+  // 9. account_update offboarding & reconnection + safe DELETE disconnect never deregisters/deletes WhatsApp account
+  const offboardBody = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: '887766554433221',
+        changes: [
+          {
+            field: 'account_update',
+            value: {
+              event: 'ACCOUNT_OFFBOARDED',
+              waba_info: { waba_id: '887766554433221' },
+              disconnection_info: { reason: 'PRIMARY_INACTIVITY', initiated_by: 'SYSTEM' },
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const offboardRes = await captureConsoleOutput(() =>
+    handleWebhook(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hub-Signature-256': signWebhookPayload(offboardBody, envCoex.META_APP_SECRET!),
+        },
+        body: offboardBody,
+      }),
+      { env: envCoex, persistence, gemini: coexGemini, fetchImpl: mockCoexFetch }
+    )
+  );
+  assert.equal(offboardRes.result.status, 200);
+  assert.equal(fakeDb.integrations.get('clinic_coex:meta_whatsapp')?.coexistence_status, 'offboarded');
+  assert.equal(fakeDb.integrations.get('clinic_coex:meta_whatsapp')?.coexistence_confirmed, false);
+
+  const reconnectBody = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: '887766554433221',
+        changes: [
+          {
+            field: 'account_update',
+            value: {
+              event: 'ACCOUNT_RECONNECTED',
+              waba_info: { waba_id: '887766554433221' },
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const reconnectRes = await captureConsoleOutput(() =>
+    handleWebhook(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hub-Signature-256': signWebhookPayload(reconnectBody, envCoex.META_APP_SECRET!),
+        },
+        body: reconnectBody,
+      }),
+      { env: envCoex, persistence, gemini: coexGemini, fetchImpl: mockCoexFetch }
+    )
+  );
+  assert.equal(reconnectRes.result.status, 200);
+  assert.equal(fakeDb.integrations.get('clinic_coex:meta_whatsapp')?.coexistence_status, 'connected');
+  assert.equal(fakeDb.integrations.get('clinic_coex:meta_whatsapp')?.coexistence_confirmed, true);
+
+  const deleteRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_coex', {
+        method: 'DELETE',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'X-Tenant-Session': completeJson.customerSessionToken,
+        },
+      }),
+      { env: envCoex, persistence, fetchImpl: mockCoexFetch, nowMs: baseNow + 180_000 }
+    )
+  );
+  assert.equal(deleteRes.result.status, 200);
+  assert.equal(deregisterEndpointCalled, false);
+  assert.equal(deleteAccountCalled, false);
+  assert.equal(fakeDb.integrations.get('clinic_coex:meta_whatsapp')?.status, 'revoked');
+  assert.equal(fakeDb.integrations.get('clinic_coex:meta_whatsapp')?.coexistence_status, 'disconnected');
+});
+
+test('Coexistence status verification never fakes Coexistence when Meta reports is_on_biz_app=false', async () => {
+  const fakeDb = new MockPostgresDb();
+  const persistence = new PostgresBackendPersistence(fakeDb, TEST_ENCRYPTION_KEY_HEX);
+  const envCoex: EnvSource = {
+    ...TEST_ENV,
+    META_APP_ID: '1101283142266396',
+    META_OAUTH_CONFIG_ID: '1827275585242119',
+    META_GRAPH_API_VERSION: 'v26.0',
+  };
+
+  const getInit = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_cloud_only', {
+        method: 'GET',
+        headers: { Origin: 'https://www.aivarsh.in' },
+      }),
+      { env: envCoex, persistence }
+    )
+  );
+  const initJson = (await getInit.result.json()) as {
+    embeddedSignup: { stateToken: string; customerSessionToken: string };
+  };
+
+  let smbSyncCalled = false;
+  const mockCloudOnlyFetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    if (url.endsWith('/smb_app_data')) {
+      smbSyncCalled = true;
+    }
+    if (url.endsWith('/oauth/access_token') && method === 'POST') {
+      return new Response(JSON.stringify({ access_token: 'EAAG_CLOUD_ONLY_TOKEN', token_type: 'bearer' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/443322110099887?')) {
+      return new Response(JSON.stringify({ id: '443322110099887', name: 'Cloud Only Clinic' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/443322110099887/phone_numbers')) {
+      return new Response(
+        JSON.stringify({
+          data: [{ id: '665544332211009', display_phone_number: '+91 97777 88888', verified_name: 'Cloud Only Clinic' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/443322110099887/subscribed_apps') && method === 'POST') {
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    if (url.includes('/665544332211009?fields=id')) {
+      return new Response(
+        JSON.stringify({
+          id: '665544332211009',
+          status: 'CONNECTED',
+          is_on_biz_app: false,
+          platform_type: 'CLOUD_API',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const completeRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': initJson.embeddedSignup.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_cloud_only',
+          code: 'AQD_CLOUD_ONLY_001',
+          state: initJson.embeddedSignup.stateToken,
+          wabaId: '443322110099887',
+          phoneNumberId: '665544332211009',
+          onboardingEvent: 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING',
+        }),
+      }),
+      { env: envCoex, persistence, fetchImpl: mockCloudOnlyFetch }
+    )
+  );
+  assert.equal(completeRes.result.status, 200);
+  const json = (await completeRes.result.json()) as {
+    coexistenceConfirmed: boolean;
+    integration: {
+      coexistenceConfirmed: boolean;
+      coexistenceStatus: string;
+      onboardingMethod: string;
+      isOnBizApp: boolean;
+      platformType: string;
+    };
+    warnings: string[];
+  };
+  assert.equal(json.coexistenceConfirmed, false);
+  assert.equal(json.integration.coexistenceConfirmed, false);
+  assert.equal(json.integration.coexistenceStatus, 'unconfirmed');
+  assert.equal(json.integration.onboardingMethod, 'embedded_signup');
+  assert.equal(json.integration.isOnBizApp, false);
+  assert.equal(json.integration.platformType, 'CLOUD_API');
+  assert.equal(smbSyncCalled, false);
+  assert.ok(json.warnings.length > 0);
+
+  // PARTNER_REMOVED webhook transitions status to revoked & coexistence_status to disconnected
+  const partnerRemovedBody = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: '443322110099887',
+        changes: [
+          {
+            field: 'account_update',
+            value: {
+              event: 'PARTNER_REMOVED',
+              waba_info: { waba_id: '443322110099887' },
+              disconnection_info: { reason: 'USER_DISCONNECTED', initiated_by: 'USER' },
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const partnerRemovedRes = await captureConsoleOutput(() =>
+    handleWebhook(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hub-Signature-256': signWebhookPayload(partnerRemovedBody, envCoex.META_APP_SECRET!),
+        },
+        body: partnerRemovedBody,
+      }),
+      { env: envCoex, persistence, fetchImpl: mockCloudOnlyFetch }
+    )
+  );
+  assert.equal(partnerRemovedRes.result.status, 200);
+  assert.equal(fakeDb.integrations.get('clinic_cloud_only:meta_whatsapp')?.status, 'revoked');
+  assert.equal(
+    fakeDb.integrations.get('clinic_cloud_only:meta_whatsapp')?.coexistence_status,
+    'disconnected'
+  );
 });

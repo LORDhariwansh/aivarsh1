@@ -15,11 +15,13 @@ import {
 import {
   discoverWabaIdFromToken,
   exchangeOAuthCodeForToken,
+  fetchPhoneNumberStatus,
   fetchWabaDetails,
   fetchWabaPhoneNumbers,
   MetaOAuthExchangeError,
   revokeMetaTokenPermissions,
   subscribeAppToWaba,
+  triggerSmbAppDataSync,
   unsubscribeAppFromWaba,
   type FetchLike,
 } from '../../../lib/meta/whatsapp.js';
@@ -42,6 +44,8 @@ import {
   PersistenceUnavailableError,
   resolvePostgresPersistence,
   type BackendPersistence,
+  type CoexistenceStatus,
+  type OnboardingMethod,
 } from '../../../lib/storage.js';
 
 export interface EmbeddedSignupHandlerDeps {
@@ -57,13 +61,78 @@ interface EmbeddedSignupPostBody {
   code?: unknown;
   state?: unknown;
   wabaId?: unknown;
+  messagingAccountIds?: unknown;
   phoneNumberId?: unknown;
   businessPortfolioId?: unknown;
+  onboardingEvent?: unknown;
+  isOnBizApp?: unknown;
+  syncHistoryConsent?: unknown;
+}
+
+interface EmbeddedSignupPatchBody {
+  tenantId?: unknown;
+  action?: unknown;
+  consent?: unknown;
 }
 
 const DEFAULT_EMBEDDED_SIGNUP_CONFIG_ID = '1827275585242119';
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_CODE_LENGTH = 2048;
+const SYNC_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+function extractValidMetaIdArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const ids: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (isValidMetaNumericId(trimmed)) {
+        ids.push(trimmed);
+      }
+    }
+  }
+  return ids;
+}
+
+function evaluateCoexistenceVerification(params: {
+  verifiedByMeta: boolean;
+  isOnBizApp?: boolean;
+  platformType?: string;
+  clientCoexistenceHint: boolean;
+}): {
+  onboardingMethod: OnboardingMethod;
+  coexistenceConfirmed: boolean;
+  coexistenceStatus: CoexistenceStatus;
+} {
+  if (!params.verifiedByMeta) {
+    return {
+      onboardingMethod: 'embedded_signup',
+      coexistenceConfirmed: false,
+      coexistenceStatus: params.clientCoexistenceHint ? 'unconfirmed' : 'not_applicable',
+    };
+  }
+
+  if (params.isOnBizApp === true) {
+    if (!params.platformType || params.platformType === 'CLOUD_API') {
+      return {
+        onboardingMethod: 'coexistence',
+        coexistenceConfirmed: true,
+        coexistenceStatus: 'connected',
+      };
+    }
+    return {
+      onboardingMethod: 'coexistence',
+      coexistenceConfirmed: false,
+      coexistenceStatus: 'pending_verification',
+    };
+  }
+
+  return {
+    onboardingMethod: 'embedded_signup',
+    coexistenceConfirmed: false,
+    coexistenceStatus: params.clientCoexistenceHint ? 'unconfirmed' : 'not_applicable',
+  };
+}
 
 function extractPresentedSessionToken(request: Request): string | null {
   const headerToken = request.headers.get('x-tenant-session')?.trim();
@@ -322,9 +391,16 @@ async function handleCompleteEmbeddedSignup(
   }
 
   const rawWabaId = typeof body.wabaId === 'string' ? body.wabaId.trim() : undefined;
+  const messagingAccountIds = extractValidMetaIdArray(body.messagingAccountIds);
   const rawPhoneNumberId = typeof body.phoneNumberId === 'string' ? body.phoneNumberId.trim() : undefined;
   const rawBusinessPortfolioId =
     typeof body.businessPortfolioId === 'string' ? body.businessPortfolioId.trim() : undefined;
+  const onboardingEvent =
+    typeof body.onboardingEvent === 'string' ? body.onboardingEvent.trim() : undefined;
+  const clientIsOnBizApp = body.isOnBizApp === true;
+  const syncHistoryConsent = body.syncHistoryConsent === true;
+  const clientCoexistenceHint =
+    onboardingEvent === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING' || clientIsOnBizApp;
 
   if (
     (rawWabaId && !isValidMetaNumericId(rawWabaId)) ||
@@ -367,8 +443,8 @@ async function handleCompleteEmbeddedSignup(
     return errorResponse(ctx, 500, 'INTERNAL_ERROR', 'Unexpected error during Meta token exchange.');
   }
 
-  // Discover WABA ID from token granular_scopes if browser WA_EMBEDDED_SIGNUP event was absent
-  let resolvedWabaId = rawWabaId;
+  // Resolve Messaging/WABA ID from v3/v4 `waba_id`, v5 `messaging_account_ids`, or `debug_token`
+  let resolvedWabaId = rawWabaId ?? messagingAccountIds[0];
   let grantedScopes: string[] | undefined;
   if (!resolvedWabaId) {
     const discovered = await discoverWabaIdFromToken({
@@ -445,6 +521,45 @@ async function handleCompleteEmbeddedSignup(
   }
 
   const nowMs = deps.nowMs ?? Date.now();
+
+  // Verify Coexistence status directly via Meta Graph API (`is_on_biz_app` + `platform_type`)
+  // and NEVER register the existing Coexistence number via Cloud API `/register`.
+  let coexistenceEval: ReturnType<typeof evaluateCoexistenceVerification> = {
+    onboardingMethod: 'embedded_signup',
+    coexistenceConfirmed: false,
+    coexistenceStatus: clientCoexistenceHint ? 'unconfirmed' : 'not_applicable',
+  };
+  let metaIsOnBizApp: boolean | undefined;
+  let metaPlatformType: string | undefined;
+
+  if (resolvedPhoneNumberId) {
+    const phoneStatus = await fetchPhoneNumberStatus({
+      phoneNumberId: resolvedPhoneNumberId,
+      accessToken: tokenResult.accessToken,
+      graphApiVersion: oauthConfig.metaGraphApiVersion,
+      fetchImpl: deps.fetchImpl,
+    });
+    metaIsOnBizApp = phoneStatus.isOnBizApp;
+    metaPlatformType = phoneStatus.platformType;
+    displayPhoneNumber = displayPhoneNumber ?? phoneStatus.displayPhoneNumber;
+    businessName = businessName ?? phoneStatus.verifiedName;
+
+    coexistenceEval = evaluateCoexistenceVerification({
+      verifiedByMeta: phoneStatus.verifiedByMeta,
+      isOnBizApp: phoneStatus.isOnBizApp,
+      platformType: phoneStatus.platformType,
+      clientCoexistenceHint,
+    });
+
+    if (clientCoexistenceHint && !coexistenceEval.coexistenceConfirmed) {
+      warnings.push(
+        coexistenceEval.coexistenceStatus === 'pending_verification'
+          ? `Meta reported is_on_biz_app=true with platform_type=${metaPlatformType ?? 'unknown'}. Coexistence requires platform_type=CLOUD_API.`
+          : 'Coexistence onboarding event was received, but Meta Graph API has not yet confirmed is_on_biz_app=true and platform_type=CLOUD_API.'
+      );
+    }
+  }
+
   let persistenceResult;
   try {
     persistenceResult = await persistence.saveIntegrationToken({
@@ -459,7 +574,7 @@ async function handleCompleteEmbeddedSignup(
       phoneNumberId: resolvedPhoneNumberId,
       displayPhoneNumber,
       webhookSubscribed,
-      onboardingMethod: 'embedded_signup',
+      onboardingMethod: coexistenceEval.onboardingMethod,
       receivedAt: new Date(nowMs).toISOString(),
       accessToken: tokenResult.accessToken,
     });
@@ -481,10 +596,95 @@ async function handleCompleteEmbeddedSignup(
     );
   }
 
+  const syncDeadlineAt =
+    coexistenceEval.coexistenceConfirmed && resolvedPhoneNumberId
+      ? new Date(nowMs + SYNC_WINDOW_MS).toISOString()
+      : undefined;
+
+  if (persistence.updateCoexistenceState) {
+    await persistence.updateCoexistenceState(tenantId, {
+      onboardingMethod: coexistenceEval.onboardingMethod,
+      coexistenceConfirmed: coexistenceEval.coexistenceConfirmed,
+      coexistenceStatus: coexistenceEval.coexistenceStatus,
+      isOnBizApp: metaIsOnBizApp,
+      platformType: metaPlatformType,
+      displayPhoneNumber,
+      businessName,
+      syncDeadlineAt,
+    });
+  }
+
+  // Initiate SMB App Data API synchronization ONLY for Meta-confirmed Coexistence numbers
+  if (
+    coexistenceEval.coexistenceConfirmed &&
+    resolvedPhoneNumberId &&
+    persistence.recordSmbSyncAttempt
+  ) {
+    const syncIso = new Date(nowMs).toISOString();
+    const contactsRes = await triggerSmbAppDataSync({
+      phoneNumberId: resolvedPhoneNumberId,
+      syncType: 'smb_app_state_sync',
+      accessToken: tokenResult.accessToken,
+      graphApiVersion: oauthConfig.metaGraphApiVersion,
+      fetchImpl: deps.fetchImpl,
+    });
+
+    if (!contactsRes.accepted) {
+      warnings.push(
+        `Contacts sync initiation was not accepted (${contactsRes.errorMessage ?? 'unknown error'}).`
+      );
+    }
+
+    let historyStatus: 'declined' | 'requested' | 'failed' = syncHistoryConsent
+      ? 'requested'
+      : 'declined';
+    let historyRequestId: string | undefined;
+    let historyRequestedAt: string | undefined;
+    let lastSyncError = contactsRes.accepted ? null : (contactsRes.errorMessage ?? null);
+
+    if (syncHistoryConsent) {
+      const historyRes = await triggerSmbAppDataSync({
+        phoneNumberId: resolvedPhoneNumberId,
+        syncType: 'history',
+        accessToken: tokenResult.accessToken,
+        graphApiVersion: oauthConfig.metaGraphApiVersion,
+        fetchImpl: deps.fetchImpl,
+      });
+      if (historyRes.accepted && historyRes.requestId) {
+        historyStatus = 'requested';
+        historyRequestId = historyRes.requestId;
+        historyRequestedAt = syncIso;
+      } else {
+        historyStatus = 'failed';
+        lastSyncError = historyRes.errorMessage ?? lastSyncError;
+        warnings.push(
+          `Chat history sync was not accepted (${historyRes.errorMessage ?? 'unknown error'}).`
+        );
+      }
+    }
+
+    await persistence.recordSmbSyncAttempt(tenantId, {
+      contactsSyncStatus: contactsRes.accepted ? 'requested' : 'failed',
+      contactsSyncRequestId: contactsRes.requestId,
+      contactsSyncRequestedAt: syncIso,
+      historySyncConsented: syncHistoryConsent,
+      historySyncStatus: historyStatus,
+      historySyncRequestId: historyRequestId,
+      historySyncRequestedAt: historyRequestedAt,
+      lastSyncError,
+    });
+  }
+
+  const latestSummary = persistence.getIntegrationSummary
+    ? await persistence.getIntegrationSummary(tenantId)
+    : null;
+
   logger.info('embedded_signup_completed', {
     tenantId,
     integrationId: persistenceResult.integrationId,
     integrationStatus: persistenceResult.status,
+    onboardingMethod: coexistenceEval.onboardingMethod,
+    coexistenceConfirmed: coexistenceEval.coexistenceConfirmed,
     hasWabaId: Boolean(persistenceResult.wabaId),
     hasPhoneNumberId: Boolean(persistenceResult.phoneNumberId),
     webhookSubscribed: Boolean(persistenceResult.webhookSubscribed),
@@ -507,18 +707,28 @@ async function handleCompleteEmbeddedSignup(
       service: 'AI VARSH WhatsApp Embedded Signup',
       tenantId,
       connected: persistenceResult.status === 'active',
+      coexistenceConfirmed: coexistenceEval.coexistenceConfirmed,
       webhookSubscribed: Boolean(persistenceResult.webhookSubscribed),
-      integration: {
+      integration: latestSummary ?? {
         integrationId: persistenceResult.integrationId,
         tenantId,
         status: persistenceResult.status,
-        onboardingMethod: 'embedded_signup',
+        onboardingMethod: coexistenceEval.onboardingMethod,
+        coexistenceConfirmed: coexistenceEval.coexistenceConfirmed,
+        coexistenceStatus: coexistenceEval.coexistenceStatus,
+        isOnBizApp: metaIsOnBizApp,
+        platformType: metaPlatformType,
         businessName: persistenceResult.businessName,
         businessPortfolioId: persistenceResult.businessPortfolioId,
         wabaId: persistenceResult.wabaId,
         phoneNumberId: persistenceResult.phoneNumberId,
         displayPhoneNumber: persistenceResult.displayPhoneNumber,
         webhookSubscribed: Boolean(persistenceResult.webhookSubscribed),
+        syncDeadlineAt,
+        contactsSyncStatus: 'not_started',
+        historySyncConsented: syncHistoryConsent,
+        historySyncStatus: 'not_requested',
+        historySyncProgress: 0,
         expiresAt: persistenceResult.expiresAt,
       },
       nextStateToken,
@@ -528,6 +738,288 @@ async function handleCompleteEmbeddedSignup(
     },
     { 'Set-Cookie': buildTenantSessionCookieHeader(customerSessionToken, { isHttps }) }
   );
+}
+
+async function handlePatchAction(
+  ctx: ResponseContext,
+  oauthConfig: MetaOAuthConfig,
+  persistence: BackendPersistence,
+  logger: {
+    info: (e: string, m?: Record<string, unknown>) => void;
+    warn: (e: string, m?: Record<string, unknown>) => void;
+  },
+  deps: EmbeddedSignupHandlerDeps
+): Promise<Response> {
+  const originError = validateApprovedBrowserOrigin(ctx);
+  if (originError) return originError;
+
+  let rawBuffer: Buffer;
+  try {
+    rawBuffer = await readRawBodyWithLimit(ctx.request, MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return errorResponse(ctx, 413, 'PAYLOAD_TOO_LARGE', 'Request payload exceeds size limit.');
+    }
+    return errorResponse(ctx, 400, 'INVALID_BODY', 'Unable to read request body.');
+  }
+
+  let body: EmbeddedSignupPatchBody;
+  try {
+    const parsed = JSON.parse(rawBuffer.toString('utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return errorResponse(ctx, 400, 'INVALID_JSON', 'Request body must be a JSON object.');
+    }
+    body = parsed as EmbeddedSignupPatchBody;
+  } catch {
+    return errorResponse(ctx, 400, 'INVALID_JSON', 'Malformed JSON request body.');
+  }
+
+  const tenantId =
+    typeof body.tenantId === 'string' && body.tenantId.trim() ? body.tenantId.trim() : 'default';
+  if (!isValidTenantId(tenantId)) {
+    return errorResponse(ctx, 400, 'INVALID_TENANT_ID', 'Invalid customer workspace identifier.');
+  }
+
+  const presentedSession = extractPresentedSessionToken(ctx.request);
+  const sessionCheck = verifySignedTenantSessionToken(
+    presentedSession,
+    oauthConfig.oauthStateSecret,
+    { expectedTenantId: tenantId, nowMs: deps.nowMs }
+  );
+  if (!sessionCheck.valid) {
+    const isMismatch = sessionCheck.reason === 'tenant_authorization_mismatch';
+    return errorResponse(
+      ctx,
+      isMismatch ? 403 : 401,
+      isMismatch ? 'TENANT_AUTHORIZATION_MISMATCH' : 'MISSING_CUSTOMER_AUTHORIZATION',
+      isMismatch
+        ? 'Your session authorization does not grant access to this workspace.'
+        : 'Customer session authorization is required.'
+    );
+  }
+
+  if (
+    !persistence.getIntegrationSyncContext ||
+    !persistence.updateCoexistenceState ||
+    !persistence.recordSmbSyncAttempt
+  ) {
+    return errorResponse(
+      ctx,
+      503,
+      'PERSISTENCE_UNAVAILABLE',
+      'Coexistence synchronization persistence adapter is unavailable.'
+    );
+  }
+
+  const syncCtx = await persistence.getIntegrationSyncContext(tenantId);
+  if (!syncCtx || syncCtx.status === 'revoked' || !syncCtx.accessToken) {
+    return errorResponse(
+      ctx,
+      404,
+      'ACTIVE_INTEGRATION_REQUIRED',
+      'No active WhatsApp integration found for this workspace.'
+    );
+  }
+  if (!syncCtx.phoneNumberId) {
+    return errorResponse(
+      ctx,
+      400,
+      'MISSING_PHONE_NUMBER_ID',
+      'Connect a WhatsApp phone_number_id before verifying Coexistence or syncing SMB data.'
+    );
+  }
+
+  const nowMs = deps.nowMs ?? Date.now();
+  const action = typeof body.action === 'string' ? body.action.trim() : '';
+
+  if (action === 'verify_status') {
+    const phoneStatus = await fetchPhoneNumberStatus({
+      phoneNumberId: syncCtx.phoneNumberId,
+      accessToken: syncCtx.accessToken,
+      graphApiVersion: oauthConfig.metaGraphApiVersion,
+      fetchImpl: deps.fetchImpl,
+    });
+    if (!phoneStatus.verifiedByMeta) {
+      return errorResponse(
+        ctx,
+        502,
+        'META_STATUS_VERIFICATION_FAILED',
+        phoneStatus.errorMessage ?? 'Unable to verify phone number status with Meta Graph API.'
+      );
+    }
+
+    const evalRes = evaluateCoexistenceVerification({
+      verifiedByMeta: true,
+      isOnBizApp: phoneStatus.isOnBizApp,
+      platformType: phoneStatus.platformType,
+      clientCoexistenceHint: syncCtx.onboardingMethod === 'coexistence',
+    });
+
+    const summary = await persistence.updateCoexistenceState(tenantId, {
+      onboardingMethod: evalRes.onboardingMethod,
+      coexistenceConfirmed: evalRes.coexistenceConfirmed,
+      coexistenceStatus: evalRes.coexistenceStatus,
+      isOnBizApp: phoneStatus.isOnBizApp,
+      platformType: phoneStatus.platformType,
+      displayPhoneNumber: phoneStatus.displayPhoneNumber,
+      businessName: phoneStatus.verifiedName,
+      syncDeadlineAt:
+        evalRes.coexistenceConfirmed && !syncCtx.syncDeadlineAt
+          ? new Date(nowMs + SYNC_WINDOW_MS).toISOString()
+          : syncCtx.syncDeadlineAt,
+    });
+
+    logger.info('embedded_signup_status_verified', {
+      tenantId,
+      coexistenceConfirmed: evalRes.coexistenceConfirmed,
+      isOnBizApp: phoneStatus.isOnBizApp,
+      platformType: phoneStatus.platformType,
+    });
+
+    return jsonResponse(ctx, 200, {
+      success: true,
+      service: 'AI VARSH WhatsApp Embedded Signup',
+      tenantId,
+      coexistenceConfirmed: evalRes.coexistenceConfirmed,
+      integration: summary,
+      requestId: ctx.requestId,
+    });
+  }
+
+  if (action === 'sync_contacts' || action === 'sync_history') {
+    if (!syncCtx.coexistenceConfirmed) {
+      return errorResponse(
+        ctx,
+        400,
+        'COEXISTENCE_NOT_CONFIRMED',
+        'Meta must confirm Coexistence (is_on_biz_app=true) before initiating SMB synchronization.'
+      );
+    }
+
+    if (syncCtx.syncDeadlineAt && nowMs > Date.parse(syncCtx.syncDeadlineAt)) {
+      await persistence.recordSmbSyncAttempt(tenantId, {
+        ...(action === 'sync_contacts'
+          ? { contactsSyncStatus: 'expired' }
+          : { historySyncStatus: 'expired' }),
+        lastSyncError: 'Meta 24-hour Coexistence synchronization window has expired.',
+      });
+      return errorResponse(
+        ctx,
+        400,
+        'SYNC_WINDOW_EXPIRED',
+        'Meta requires Coexistence contacts and history sync within 24 hours of onboarding.'
+      );
+    }
+
+    if (action === 'sync_history') {
+      if (body.consent !== true) {
+        return errorResponse(
+          ctx,
+          400,
+          'HISTORY_SYNC_CONSENT_REQUIRED',
+          'Explicit customer consent is required before importing WhatsApp chat history.'
+        );
+      }
+      if (
+        syncCtx.historySyncRequestId ||
+        syncCtx.historySyncStatus === 'requested' ||
+        syncCtx.historySyncStatus === 'in_progress' ||
+        syncCtx.historySyncStatus === 'completed'
+      ) {
+        return errorResponse(
+          ctx,
+          409,
+          'SYNC_ALREADY_REQUESTED',
+          'History synchronization has already been requested for this onboarding session (Meta allows one request per cycle).'
+        );
+      }
+    } else if (
+      syncCtx.contactsSyncRequestId ||
+      syncCtx.contactsSyncStatus === 'requested' ||
+      syncCtx.contactsSyncStatus === 'in_progress' ||
+      syncCtx.contactsSyncStatus === 'completed'
+    ) {
+      return errorResponse(
+        ctx,
+        409,
+        'SYNC_ALREADY_REQUESTED',
+        'Contacts synchronization has already been requested for this onboarding session (Meta allows one request per cycle).'
+      );
+    }
+
+    const syncType = action === 'sync_contacts' ? 'smb_app_state_sync' : 'history';
+    const syncRes = await triggerSmbAppDataSync({
+      phoneNumberId: syncCtx.phoneNumberId,
+      syncType,
+      accessToken: syncCtx.accessToken,
+      graphApiVersion: oauthConfig.metaGraphApiVersion,
+      fetchImpl: deps.fetchImpl,
+    });
+    const nowIso = new Date(nowMs).toISOString();
+
+    if (!syncRes.accepted) {
+      const isLimit = syncRes.errorCode === 2593107;
+      const isExpired = syncRes.errorCode === 2593108;
+      const updated = await persistence.recordSmbSyncAttempt(tenantId, {
+        ...(action === 'sync_contacts'
+          ? { contactsSyncStatus: isExpired ? 'expired' : 'failed' }
+          : { historySyncConsented: true, historySyncStatus: isExpired ? 'expired' : 'failed' }),
+        lastSyncError: syncRes.errorMessage ?? 'SMB data synchronization rejected by Meta',
+      });
+      logger.warn('embedded_signup_smb_sync_rejected', {
+        tenantId,
+        syncType,
+        errorCode: syncRes.errorCode,
+      });
+      return jsonResponse(ctx, isLimit ? 409 : isExpired ? 400 : 502, {
+        success: false,
+        error: {
+          code: isLimit
+            ? 'META_SYNC_LIMIT_EXCEEDED'
+            : isExpired
+            ? 'SYNC_WINDOW_EXPIRED'
+            : 'META_SYNC_FAILED',
+          message: syncRes.errorMessage ?? 'Meta rejected SMB synchronization request.',
+        },
+        integration: updated,
+        requestId: ctx.requestId,
+      });
+    }
+
+    const updated = await persistence.recordSmbSyncAttempt(tenantId, {
+      ...(action === 'sync_contacts'
+        ? {
+            contactsSyncStatus: 'requested',
+            contactsSyncRequestId: syncRes.requestId,
+            contactsSyncRequestedAt: nowIso,
+          }
+        : {
+            historySyncConsented: true,
+            historySyncStatus: 'requested',
+            historySyncRequestId: syncRes.requestId,
+            historySyncRequestedAt: nowIso,
+          }),
+      lastSyncError: null,
+    });
+
+    logger.info('embedded_signup_smb_sync_initiated', {
+      tenantId,
+      syncType,
+      requestId: syncRes.requestId,
+    });
+
+    return jsonResponse(ctx, 200, {
+      success: true,
+      service: 'AI VARSH WhatsApp Embedded Signup',
+      tenantId,
+      syncType,
+      syncRequestId: syncRes.requestId,
+      integration: updated,
+      requestId: ctx.requestId,
+    });
+  }
+
+  return errorResponse(ctx, 400, 'INVALID_ACTION', 'Unsupported action. Use verify_status, sync_contacts, or sync_history.');
 }
 
 async function handleDisconnect(
@@ -650,13 +1142,18 @@ export async function handleEmbeddedSignup(
   deps: EmbeddedSignupHandlerDeps = {}
 ): Promise<Response> {
   const env = deps.env ?? process.env;
-  const init = initRequestContext(request, ['GET', 'POST', 'DELETE'], env);
+  const init = initRequestContext(request, ['GET', 'POST', 'PATCH', 'DELETE'], env);
   if (!init.ok) return init.response;
   if (init.preflight) return init.preflight;
 
   const { ctx, logger } = init;
 
-  if (request.method !== 'GET' && request.method !== 'POST' && request.method !== 'DELETE') {
+  if (
+    request.method !== 'GET' &&
+    request.method !== 'POST' &&
+    request.method !== 'PATCH' &&
+    request.method !== 'DELETE'
+  ) {
     return methodNotAllowedResponse(ctx);
   }
 
@@ -665,6 +1162,8 @@ export async function handleEmbeddedSignup(
       ? { keyPrefix: 'embedded_signup_status', limit: 60, windowMs: 60_000 }
       : request.method === 'POST'
       ? { keyPrefix: 'embedded_signup_complete', limit: 15, windowMs: 60_000 }
+      : request.method === 'PATCH'
+      ? { keyPrefix: 'embedded_signup_sync', limit: 20, windowMs: 60_000 }
       : { keyPrefix: 'embedded_signup_disconnect', limit: 15, windowMs: 60_000 };
 
   const rateLimited = await applyRateLimit(ctx, policy, deps.rateLimitStore, deps.nowMs);
@@ -694,6 +1193,9 @@ export async function handleEmbeddedSignup(
   }
   if (request.method === 'POST') {
     return handleCompleteEmbeddedSignup(ctx, oauthConfig, persistenceRes.persistence, logger, deps);
+  }
+  if (request.method === 'PATCH') {
+    return handlePatchAction(ctx, oauthConfig, persistenceRes.persistence, logger, deps);
   }
   return handleDisconnect(ctx, oauthConfig, persistenceRes.persistence, logger, deps);
 }

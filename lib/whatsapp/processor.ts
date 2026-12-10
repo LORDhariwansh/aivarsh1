@@ -15,6 +15,7 @@ export type MessageProcessingOutcomeKind =
   | 'skipped_ai_disabled'
   | 'skipped_ai_unavailable'
   | 'skipped_missing_sender'
+  | 'skipped_self_echo'
   | 'skipped_unsupported_type'
   | 'failed_ai'
   | 'failed_whatsapp';
@@ -41,6 +42,10 @@ export interface MessageHandlerContext {
 
 export type MessageTypeHandler = (ctx: MessageHandlerContext) => Promise<MessageProcessingOutcome>;
 
+function normalizePhoneDigits(phone?: string): string {
+  return phone ? phone.replace(/\D/g, '') : '';
+}
+
 async function handleTextMessage(ctx: MessageHandlerContext): Promise<MessageProcessingOutcome> {
   const {
     event,
@@ -59,6 +64,22 @@ async function handleTextMessage(ctx: MessageHandlerContext): Promise<MessagePro
       outcome: 'skipped_missing_sender',
       messageId: event.messageId,
       tenantId: integration.tenantId,
+    };
+  }
+
+  // Anti-loop guard: never generate an AI reply if sender matches the business's own number
+  const senderDigits = normalizePhoneDigits(event.from);
+  const businessDigits = normalizePhoneDigits(integration.displayPhoneNumber);
+  if (senderDigits && businessDigits && senderDigits === businessDigits) {
+    logger.info('whatsapp_self_echo_reply_prevented', {
+      tenantId: integration.tenantId,
+      messageId: event.messageId,
+    });
+    return {
+      outcome: 'skipped_self_echo',
+      messageId: event.messageId,
+      tenantId: integration.tenantId,
+      errorCode: 'SELF_ECHO_LOOP_PREVENTED',
     };
   }
 

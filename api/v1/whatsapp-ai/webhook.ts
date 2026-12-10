@@ -230,6 +230,10 @@ async function handleWebhookEventPost(
 
   let receivedMessages = 0;
   let receivedStatuses = 0;
+  let receivedSmbEchoes = 0;
+  let receivedStateSyncs = 0;
+  let receivedHistoryChunks = 0;
+  let receivedAccountUpdates = 0;
   let receivedUnsupported = 0;
   let duplicateEvents = 0;
   let queuedMessages = 0;
@@ -239,9 +243,16 @@ async function handleWebhookEventPost(
   let failedProcessing = 0;
 
   for (const event of batch.events) {
+    const eventPhoneNumberId =
+      event.kind === 'unsupported' ? undefined : event.phoneNumberId;
+    const eventMessageId =
+      event.kind === 'message' || event.kind === 'status' || event.kind === 'smb_message_echo'
+        ? event.messageId
+        : undefined;
+
     const tenantId =
-      event.kind === 'message' || event.kind === 'status'
-        ? await resolveTenantIdForEvent(event.phoneNumberId, event.wabaId)
+      event.kind !== 'unsupported'
+        ? await resolveTenantIdForEvent(eventPhoneNumberId, event.wabaId)
         : undefined;
 
     const claim = await persistence.claimWebhookEvent({
@@ -249,17 +260,44 @@ async function handleWebhookEventPost(
       eventKey: event.eventKey,
       tenantId,
       wabaId: event.wabaId,
-      phoneNumberId: event.kind === 'unsupported' ? undefined : event.phoneNumberId,
+      phoneNumberId: eventPhoneNumberId,
       eventKind: event.kind,
-      messageId: event.kind === 'unsupported' ? undefined : event.messageId,
-      messageType: event.kind === 'message' ? event.messageType : undefined,
-      statusValue: event.kind === 'status' ? event.status : undefined,
+      messageId: eventMessageId,
+      messageType:
+        event.kind === 'message' || event.kind === 'smb_message_echo'
+          ? event.messageType
+          : undefined,
+      statusValue:
+        event.kind === 'status'
+          ? event.status
+          : event.kind === 'account_update'
+          ? event.event
+          : event.kind === 'smb_app_state_sync'
+          ? event.action
+          : event.kind === 'history' && event.progress !== undefined
+          ? `${event.progress}%`
+          : undefined,
       payloadSha256,
       payloadSummary: {
         objectType: batch.objectType,
         kind: event.kind,
         ...(event.kind === 'message' ? { messageType: event.messageType } : {}),
+        ...(event.kind === 'smb_message_echo'
+          ? { messageType: event.messageType, source: 'smb_app_echo' }
+          : {}),
         ...(event.kind === 'status' ? { status: event.status, errorCode: event.errorCode } : {}),
+        ...(event.kind === 'smb_app_state_sync'
+          ? { syncType: event.syncType, action: event.action }
+          : {}),
+        ...(event.kind === 'history'
+          ? {
+              phase: event.phase,
+              chunkOrder: event.chunkOrder,
+              progress: event.progress,
+              messageCount: event.messages.length,
+            }
+          : {}),
+        ...(event.kind === 'account_update' ? { event: event.event } : {}),
         ...(event.kind === 'unsupported' ? { field: event.field } : {}),
       },
       processingStatus: 'received',
@@ -275,6 +313,130 @@ async function handleWebhookEventPost(
       if (persistence.updateOutboundDeliveryStatus) {
         await persistence.updateOutboundDeliveryStatus(event.messageId, event.status);
       }
+      if (claim.eventDbId !== undefined) {
+        await persistence.updateWebhookEventStatus(claim.eventDbId, 'processed', {
+          tenantId,
+        });
+      }
+      continue;
+    }
+
+    // Coexistence WhatsApp Business App outbound echoes: log cleanly and NEVER trigger AI replies
+    if (event.kind === 'smb_message_echo') {
+      receivedSmbEchoes += 1;
+      if (tenantId && event.phoneNumberId && persistence.recordNonReplyMessage) {
+        await persistence.recordNonReplyMessage({
+          tenantId,
+          webhookEventId: claim.eventDbId,
+          phoneNumberId: event.phoneNumberId,
+          inboundMessageId: event.messageId,
+          inboundMessageType: event.messageType,
+          peerWaId: event.to ?? event.from,
+          messageSource: 'smb_app_echo',
+          replyStatus: 'echo_logged',
+        });
+      }
+      logger.info('whatsapp_coexistence_smb_echo_logged', {
+        tenantId,
+        messageId: event.messageId,
+        messageType: event.messageType,
+      });
+      if (claim.eventDbId !== undefined) {
+        await persistence.updateWebhookEventStatus(claim.eventDbId, 'processed', {
+          tenantId,
+        });
+      }
+      continue;
+    }
+
+    // Coexistence SMB contacts sync (`smb_app_state_sync`)
+    if (event.kind === 'smb_app_state_sync') {
+      receivedStateSyncs += 1;
+      if (tenantId && event.phoneNumberId && persistence.upsertSyncedContact) {
+        await persistence.upsertSyncedContact({
+          tenantId,
+          phoneNumberId: event.phoneNumberId,
+          contactKey: event.contactKey,
+          contactWaId: event.phoneNumber,
+          bsuid: event.bsuid,
+          parentBsuid: event.parentBsuid,
+          fullName: event.fullName,
+          firstName: event.firstName,
+          username: event.username,
+          syncAction: event.action,
+        });
+      }
+      logger.info('whatsapp_coexistence_contacts_synced', {
+        tenantId,
+        action: event.action,
+        hasBsuid: Boolean(event.bsuid),
+      });
+      if (claim.eventDbId !== undefined) {
+        await persistence.updateWebhookEventStatus(claim.eventDbId, 'processed', {
+          tenantId,
+        });
+      }
+      continue;
+    }
+
+    // Coexistence 180-day chat history backfill chunks (`history`): archive without AI auto-replies
+    if (event.kind === 'history') {
+      receivedHistoryChunks += 1;
+      if (tenantId && event.phoneNumberId) {
+        if (persistence.recordNonReplyMessage) {
+          for (const msg of event.messages) {
+            await persistence.recordNonReplyMessage({
+              tenantId,
+              webhookEventId: claim.eventDbId,
+              phoneNumberId: event.phoneNumberId,
+              inboundMessageId: msg.messageId,
+              inboundMessageType: msg.messageType,
+              peerWaId: msg.from ?? msg.to,
+              messageSource: 'history_import',
+              replyStatus: 'history_archived',
+            });
+          }
+        }
+        if (persistence.recordHistoryChunkProgress) {
+          await persistence.recordHistoryChunkProgress(tenantId, {
+            phase: event.phase,
+            chunkOrder: event.chunkOrder,
+            progress: event.progress,
+          });
+        }
+      }
+      logger.info('whatsapp_coexistence_history_chunk_processed', {
+        tenantId,
+        phase: event.phase,
+        chunkOrder: event.chunkOrder,
+        progress: event.progress,
+        messageCount: event.messages.length,
+      });
+      if (claim.eventDbId !== undefined) {
+        await persistence.updateWebhookEventStatus(claim.eventDbId, 'processed', {
+          tenantId,
+        });
+      }
+      continue;
+    }
+
+    // WABA / Partner / Coexistence lifecycle events (`account_update`)
+    if (event.kind === 'account_update') {
+      receivedAccountUpdates += 1;
+      if (persistence.applyAccountUpdateLifecycle) {
+        await persistence.applyAccountUpdateLifecycle({
+          wabaId: event.wabaId,
+          phoneNumberId: event.phoneNumberId,
+          event: event.event,
+          reason: event.disconnectionReason,
+        });
+      }
+      logger.info('whatsapp_account_update_processed', {
+        tenantId,
+        wabaId: event.wabaId,
+        event: event.event,
+        reason: event.disconnectionReason,
+      });
       if (claim.eventDbId !== undefined) {
         await persistence.updateWebhookEventStatus(claim.eventDbId, 'processed', {
           tenantId,
@@ -369,7 +531,14 @@ async function handleWebhookEventPost(
   }
 
   const allDuplicates =
-    receivedMessages + receivedStatuses + receivedUnsupported === 0 && duplicateEvents > 0;
+    receivedMessages +
+      receivedStatuses +
+      receivedSmbEchoes +
+      receivedStateSyncs +
+      receivedHistoryChunks +
+      receivedAccountUpdates +
+      receivedUnsupported ===
+      0 && duplicateEvents > 0;
   const messagesProcessed = repliesSent > 0 || duplicateRepliesSuppressed > 0;
   const repliesDispatched = repliesSent > 0;
 
@@ -393,6 +562,10 @@ async function handleWebhookEventPost(
     entryCount: batch.entryCount,
     receivedMessages,
     receivedStatuses,
+    receivedSmbEchoes,
+    receivedStateSyncs,
+    receivedHistoryChunks,
+    receivedAccountUpdates,
     receivedUnsupported,
     duplicateEvents,
     queuedMessages,
@@ -413,6 +586,10 @@ async function handleWebhookEventPost(
       objectType: batch.objectType,
       receivedMessages,
       receivedStatuses,
+      receivedSmbEchoes,
+      receivedStateSyncs,
+      receivedHistoryChunks,
+      receivedAccountUpdates,
       receivedUnsupported,
       duplicateEvents,
       queuedMessages,

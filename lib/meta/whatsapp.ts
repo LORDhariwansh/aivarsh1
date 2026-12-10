@@ -319,6 +319,68 @@ export interface ParsedStatusEvent {
   errorCode?: number;
 }
 
+export interface ParsedSmbMessageEchoEvent {
+  kind: 'smb_message_echo';
+  eventKey: string;
+  wabaId?: string;
+  phoneNumberId?: string;
+  messageId: string;
+  messageType: string;
+  timestamp?: string;
+  from?: string;
+  to?: string;
+  textBody?: string;
+}
+
+export interface ParsedSmbAppStateSyncEvent {
+  kind: 'smb_app_state_sync';
+  eventKey: string;
+  wabaId?: string;
+  phoneNumberId?: string;
+  syncType: string;
+  action: string;
+  contactKey: string;
+  phoneNumber?: string;
+  bsuid?: string;
+  parentBsuid?: string;
+  fullName?: string;
+  firstName?: string;
+  username?: string;
+  timestamp?: string;
+}
+
+export interface ParsedHistorySyncMessage {
+  messageId: string;
+  from?: string;
+  to?: string;
+  messageType: string;
+  timestamp?: string;
+  historyStatus?: string;
+}
+
+export interface ParsedHistorySyncEvent {
+  kind: 'history';
+  eventKey: string;
+  wabaId?: string;
+  phoneNumberId?: string;
+  phase?: number;
+  chunkOrder?: number;
+  progress?: number;
+  messages: ParsedHistorySyncMessage[];
+}
+
+export interface ParsedAccountUpdateEvent {
+  kind: 'account_update';
+  eventKey: string;
+  wabaId?: string;
+  phoneNumberId?: string;
+  event: string;
+  ownerBusinessId?: string;
+  partnerAppId?: string;
+  disconnectionReason?: string;
+  initiatedBy?: string;
+}
+
 export interface ParsedUnsupportedEvent {
   kind: 'unsupported';
   eventKey: string;
@@ -330,6 +392,10 @@ export interface ParsedUnsupportedEvent {
 export type NormalizedWebhookEvent =
   | ParsedIncomingMessageEvent
   | ParsedStatusEvent
+  | ParsedSmbMessageEchoEvent
+  | ParsedSmbAppStateSyncEvent
+  | ParsedHistorySyncEvent
+  | ParsedAccountUpdateEvent
   | ParsedUnsupportedEvent;
 
 export interface ParsedWebhookBatch {
@@ -394,7 +460,7 @@ export function parseWhatsAppWebhookPayload(payload: unknown): ParsedWebhookBatc
       if (!isRecord(change)) continue;
       const field = typeof change.field === 'string' ? change.field : undefined;
 
-      if (field !== 'messages' || !isRecord(change.value)) {
+      if (!isRecord(change.value)) {
         events.push({
           kind: 'unsupported',
           eventKey: `unsupported_field:${wabaId ?? 'unknown'}:${field ?? 'unknown'}:${hashObjectDeterministic(change)}`,
@@ -411,6 +477,210 @@ export function parseWhatsAppWebhookPayload(payload: unknown): ParsedWebhookBatc
         metadata && typeof metadata.phone_number_id === 'string'
           ? metadata.phone_number_id
           : undefined;
+
+      if (field === 'smb_message_echoes') {
+        const echoes = Array.isArray(valueObj.message_echoes) ? valueObj.message_echoes : [];
+        let matchedEcho = false;
+        for (const echo of echoes) {
+          if (!isRecord(echo) || typeof echo.id !== 'string' || echo.id.length === 0) continue;
+          matchedEcho = true;
+          const messageType = typeof echo.type === 'string' ? echo.type : 'unknown';
+          const textBody =
+            messageType === 'text' && isRecord(echo.text) && typeof echo.text.body === 'string'
+              ? echo.text.body
+              : undefined;
+
+          events.push({
+            kind: 'smb_message_echo',
+            eventKey: `wa_echo:${echo.id}`,
+            wabaId,
+            phoneNumberId,
+            messageId: echo.id,
+            messageType,
+            timestamp: typeof echo.timestamp === 'string' ? echo.timestamp : undefined,
+            from: typeof echo.from === 'string' ? echo.from : undefined,
+            to: typeof echo.to === 'string' ? echo.to : undefined,
+            textBody,
+          });
+        }
+        if (!matchedEcho) {
+          events.push({
+            kind: 'unsupported',
+            eventKey: `wa_echo_empty:${wabaId ?? 'unknown'}:${hashObjectDeterministic(valueObj)}`,
+            objectType,
+            field,
+            wabaId,
+          });
+        }
+        continue;
+      }
+
+      if (field === 'smb_app_state_sync') {
+        const stateSyncItems = Array.isArray(valueObj.state_sync) ? valueObj.state_sync : [];
+        let matchedState = false;
+        for (const item of stateSyncItems) {
+          if (!isRecord(item)) continue;
+          matchedState = true;
+          const contact = isRecord(item.contact) ? item.contact : {};
+          const itemMetadata = isRecord(item.metadata) ? item.metadata : {};
+          const syncType = typeof item.type === 'string' ? item.type : 'contact';
+          const action = typeof item.action === 'string' ? item.action : 'add';
+          const phoneNumber =
+            typeof contact.phone_number === 'string' && contact.phone_number.trim()
+              ? contact.phone_number.trim()
+              : undefined;
+          const bsuid =
+            typeof contact.user_id === 'string' && contact.user_id.trim()
+              ? contact.user_id.trim()
+              : undefined;
+          const contactKey =
+            bsuid ?? phoneNumber ?? hashObjectDeterministic(contact);
+
+          events.push({
+            kind: 'smb_app_state_sync',
+            eventKey: `wa_state_sync:${wabaId ?? 'unknown'}:${phoneNumberId ?? 'unknown'}:${hashObjectDeterministic(item)}`,
+            wabaId,
+            phoneNumberId,
+            syncType,
+            action,
+            contactKey,
+            phoneNumber,
+            bsuid,
+            parentBsuid:
+              typeof contact.parent_user_id === 'string' ? contact.parent_user_id : undefined,
+            fullName: typeof contact.full_name === 'string' ? contact.full_name : undefined,
+            firstName: typeof contact.first_name === 'string' ? contact.first_name : undefined,
+            username: typeof contact.username === 'string' ? contact.username : undefined,
+            timestamp:
+              typeof itemMetadata.timestamp === 'string' || typeof itemMetadata.timestamp === 'number'
+                ? String(itemMetadata.timestamp)
+                : undefined,
+          });
+        }
+        if (!matchedState) {
+          events.push({
+            kind: 'unsupported',
+            eventKey: `wa_state_sync_empty:${wabaId ?? 'unknown'}:${hashObjectDeterministic(valueObj)}`,
+            objectType,
+            field,
+            wabaId,
+          });
+        }
+        continue;
+      }
+
+      if (field === 'history') {
+        const historyChunks = Array.isArray(valueObj.history) ? valueObj.history : [];
+        let matchedChunk = false;
+        for (const chunk of historyChunks) {
+          if (!isRecord(chunk)) continue;
+          matchedChunk = true;
+          const chunkMeta = isRecord(chunk.metadata) ? chunk.metadata : {};
+          const phase =
+            typeof chunkMeta.phase === 'number' && Number.isFinite(chunkMeta.phase)
+              ? chunkMeta.phase
+              : undefined;
+          const chunkOrder =
+            typeof chunkMeta.chunk_order === 'number' && Number.isFinite(chunkMeta.chunk_order)
+              ? chunkMeta.chunk_order
+              : undefined;
+          const progress =
+            typeof chunkMeta.progress === 'number' && Number.isFinite(chunkMeta.progress)
+              ? Math.min(Math.max(Math.trunc(chunkMeta.progress), 0), 100)
+              : undefined;
+
+          const parsedMessages: ParsedHistorySyncMessage[] = [];
+          const threads = Array.isArray(chunk.threads) ? chunk.threads : [];
+          for (const thread of threads) {
+            if (!isRecord(thread)) continue;
+            const threadMsgs = Array.isArray(thread.messages) ? thread.messages : [];
+            for (const m of threadMsgs) {
+              if (!isRecord(m) || typeof m.id !== 'string' || !m.id) continue;
+              const historyCtx = isRecord(m.history_context) ? m.history_context : undefined;
+              parsedMessages.push({
+                messageId: m.id,
+                from: typeof m.from === 'string' ? m.from : undefined,
+                to: typeof m.to === 'string' ? m.to : undefined,
+                messageType: typeof m.type === 'string' ? m.type : 'unknown',
+                timestamp: typeof m.timestamp === 'string' ? m.timestamp : undefined,
+                historyStatus:
+                  historyCtx && typeof historyCtx.status === 'string' ? historyCtx.status : undefined,
+              });
+            }
+          }
+
+          events.push({
+            kind: 'history',
+            eventKey: `wa_history:${wabaId ?? 'unknown'}:${phoneNumberId ?? 'unknown'}:${phase ?? 'na'}:${chunkOrder ?? 'na'}:${hashObjectDeterministic(chunk)}`,
+            wabaId,
+            phoneNumberId,
+            phase,
+            chunkOrder,
+            progress,
+            messages: parsedMessages,
+          });
+        }
+        if (!matchedChunk) {
+          events.push({
+            kind: 'unsupported',
+            eventKey: `wa_history_empty:${wabaId ?? 'unknown'}:${hashObjectDeterministic(valueObj)}`,
+            objectType,
+            field,
+            wabaId,
+          });
+        }
+        continue;
+      }
+
+      if (field === 'account_update') {
+        const acctEvent = typeof valueObj.event === 'string' ? valueObj.event : 'UNKNOWN';
+        const wabaInfo = isRecord(valueObj.waba_info) ? valueObj.waba_info : undefined;
+        const disconnectInfo = isRecord(valueObj.disconnection_info)
+          ? valueObj.disconnection_info
+          : undefined;
+        const acctWabaId =
+          wabaInfo && typeof wabaInfo.waba_id === 'string' ? wabaInfo.waba_id : wabaId;
+        const acctPhoneNumberId =
+          typeof valueObj.phone_number_id === 'string'
+            ? valueObj.phone_number_id
+            : phoneNumberId;
+
+        events.push({
+          kind: 'account_update',
+          eventKey: `wa_acct:${acctWabaId ?? 'unknown'}:${acctEvent}:${hashObjectDeterministic(valueObj)}`,
+          wabaId: acctWabaId,
+          phoneNumberId: acctPhoneNumberId,
+          event: acctEvent,
+          ownerBusinessId:
+            wabaInfo && typeof wabaInfo.owner_business_id === 'string'
+              ? wabaInfo.owner_business_id
+              : undefined,
+          partnerAppId:
+            wabaInfo && typeof wabaInfo.partner_app_id === 'string'
+              ? wabaInfo.partner_app_id
+              : undefined,
+          disconnectionReason:
+            disconnectInfo && typeof disconnectInfo.reason === 'string'
+              ? disconnectInfo.reason
+              : undefined,
+          initiatedBy:
+            disconnectInfo && typeof disconnectInfo.initiated_by === 'string'
+              ? disconnectInfo.initiated_by
+              : undefined,
+        });
+        continue;
+      }
+
+      if (field !== 'messages') {
+        events.push({
+          kind: 'unsupported',
+          eventKey: `unsupported_field:${wabaId ?? 'unknown'}:${field ?? 'unknown'}:${hashObjectDeterministic(change)}`,
+          objectType,
+          field,
+          wabaId,
+        });
+        continue;
+      }
 
       let matchedMessagesOrStatuses = false;
 
@@ -530,17 +800,25 @@ async function metaGraphJsonRequest(
   options: {
     method?: 'GET' | 'POST' | 'DELETE';
     bearerToken: string;
+    body?: unknown;
     fetchImpl?: FetchLike;
     timeoutMs?: number;
   }
 ): Promise<{ ok: boolean; status: number; body: Record<string, unknown> | null }> {
   const fetchFn = options.fetchImpl ?? fetch;
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${options.bearerToken}`,
+    Accept: 'application/json',
+  };
+  const hasBody = options.body !== undefined;
+  if (hasBody) {
+    headers['Content-Type'] = 'application/json';
+  }
+
   const response = await fetchFn(url, {
     method: options.method ?? 'GET',
-    headers: {
-      Authorization: `Bearer ${options.bearerToken}`,
-      Accept: 'application/json',
-    },
+    headers,
+    ...(hasBody ? { body: JSON.stringify(options.body) } : {}),
     signal: AbortSignal.timeout(options.timeoutMs ?? 8_000),
   });
 
@@ -806,5 +1084,147 @@ export async function revokeMetaTokenPermissions(params: {
     return { revoked: res.ok };
   } catch {
     return { revoked: false };
+  }
+}
+
+export interface PhoneNumberCoexistenceStatusResult {
+  phoneNumberId: string;
+  displayPhoneNumber?: string;
+  verifiedName?: string;
+  codeVerificationStatus?: string;
+  accountStatus?: string;
+  isOnBizApp?: boolean;
+  platformType?: string;
+  verifiedByMeta: boolean;
+  errorMessage?: string;
+}
+
+/**
+ * Verifies official Coexistence status flags (`is_on_biz_app` and `platform_type`)
+ * on a phone number node. Never assumes Coexistence unless Meta confirms it.
+ */
+export async function fetchPhoneNumberStatus(params: {
+  phoneNumberId: string;
+  accessToken: string;
+  graphApiVersion: string;
+  fetchImpl?: FetchLike;
+}): Promise<PhoneNumberCoexistenceStatusResult> {
+  const endpoint = `https://graph.facebook.com/${params.graphApiVersion}/${encodeURIComponent(
+    params.phoneNumberId
+  )}?fields=id,display_phone_number,verified_name,code_verification_status,status,is_on_biz_app,platform_type`;
+
+  try {
+    const res = await metaGraphJsonRequest(endpoint, {
+      method: 'GET',
+      bearerToken: params.accessToken,
+      fetchImpl: params.fetchImpl,
+    });
+
+    if (!res.ok || !res.body) {
+      return {
+        phoneNumberId: params.phoneNumberId,
+        verifiedByMeta: false,
+        errorMessage: `Meta phone number status query returned HTTP ${res.status}`,
+      };
+    }
+
+    return {
+      phoneNumberId:
+        typeof res.body.id === 'string' && res.body.id ? res.body.id : params.phoneNumberId,
+      displayPhoneNumber:
+        typeof res.body.display_phone_number === 'string'
+          ? res.body.display_phone_number
+          : undefined,
+      verifiedName:
+        typeof res.body.verified_name === 'string' ? res.body.verified_name : undefined,
+      codeVerificationStatus:
+        typeof res.body.code_verification_status === 'string'
+          ? res.body.code_verification_status
+          : undefined,
+      accountStatus: typeof res.body.status === 'string' ? res.body.status : undefined,
+      isOnBizApp:
+        typeof res.body.is_on_biz_app === 'boolean' ? res.body.is_on_biz_app : undefined,
+      platformType:
+        typeof res.body.platform_type === 'string' ? res.body.platform_type : undefined,
+      verifiedByMeta: true,
+    };
+  } catch (err) {
+    return {
+      phoneNumberId: params.phoneNumberId,
+      verifiedByMeta: false,
+      errorMessage: err instanceof Error ? redactString(err.message) : 'Network failure',
+    };
+  }
+}
+
+export type SmbSyncType = 'smb_app_state_sync' | 'history';
+
+export interface SmbAppDataSyncResult {
+  accepted: boolean;
+  syncType: SmbSyncType;
+  requestId?: string;
+  errorCode?: number;
+  errorMessage?: string;
+}
+
+/**
+ * Initiates one-time SMB App Data synchronization (contacts or 180-day 1:1 chat history)
+ * within Meta's 24-hour Coexistence onboarding window.
+ */
+export async function triggerSmbAppDataSync(params: {
+  phoneNumberId: string;
+  syncType: SmbSyncType;
+  accessToken: string;
+  graphApiVersion: string;
+  fetchImpl?: FetchLike;
+}): Promise<SmbAppDataSyncResult> {
+  const endpoint = `https://graph.facebook.com/${params.graphApiVersion}/${encodeURIComponent(
+    params.phoneNumberId
+  )}/smb_app_data`;
+
+  try {
+    const res = await metaGraphJsonRequest(endpoint, {
+      method: 'POST',
+      bearerToken: params.accessToken,
+      body: {
+        messaging_product: 'whatsapp',
+        sync_type: params.syncType,
+      },
+      fetchImpl: params.fetchImpl,
+      timeoutMs: 10_000,
+    });
+
+    if (res.ok && res.body) {
+      const requestId =
+        typeof res.body.request_id === 'string' && res.body.request_id.trim()
+          ? res.body.request_id.trim()
+          : undefined;
+      return {
+        accepted: Boolean(requestId),
+        syncType: params.syncType,
+        requestId,
+        ...(requestId ? {} : { errorMessage: 'Meta smb_app_data response missing request_id' }),
+      };
+    }
+
+    const metaErr =
+      res.body && isRecord(res.body.error) ? (res.body.error as Record<string, unknown>) : undefined;
+    const rawCode = metaErr?.code;
+    const errorCode =
+      typeof rawCode === 'number' && Number.isFinite(rawCode) ? rawCode : undefined;
+    const rawMsg = typeof metaErr?.message === 'string' ? redactString(metaErr.message) : undefined;
+
+    return {
+      accepted: false,
+      syncType: params.syncType,
+      errorCode,
+      errorMessage: rawMsg ?? `Meta smb_app_data rejected request with HTTP ${res.status}`,
+    };
+  } catch (err) {
+    return {
+      accepted: false,
+      syncType: params.syncType,
+      errorMessage: err instanceof Error ? redactString(err.message) : 'Network failure',
+    };
   }
 }

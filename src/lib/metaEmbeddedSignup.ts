@@ -24,14 +24,21 @@ interface FacebookLoginStatusResponse {
   authResponse?: FacebookAuthResponse | null;
 }
 
+export type EmbeddedSignupFeatureMode = 'coexistence_v5' | 'cloud_api_only_v5';
+
+interface EmbeddedSignupExtras {
+  version: 'v5';
+  features?: Array<{
+    name: 'whatsapp_business_app_onboarding';
+    enabled: boolean;
+  }>;
+}
+
 interface FacebookLoginOptions {
   config_id: string;
   response_type: 'code';
   override_default_response_type: boolean;
-  extras: {
-    setup: Record<string, never>;
-    sessionInfoVersion: '3';
-  };
+  extras: EmbeddedSignupExtras;
 }
 
 interface FacebookSdk {
@@ -55,10 +62,18 @@ declare global {
   }
 }
 
+export type EmbeddedSignupFinishEventName =
+  | 'FINISH'
+  | 'FINISH_ONLY_WABA'
+  | 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING';
+
 export interface EmbeddedSignupFinishMetadata {
+  onboardingEvent?: EmbeddedSignupFinishEventName | string;
   wabaId?: string;
+  messagingAccountIds?: string[];
   phoneNumberId?: string;
   businessPortfolioId?: string;
+  isOnBizApp?: boolean;
 }
 
 export type EmbeddedSignupWindowEvent =
@@ -92,6 +107,18 @@ function sanitizeMetaId(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   return META_ID_REGEX.test(trimmed) ? trimmed : undefined;
+}
+
+function sanitizeMetaIdList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const ids: string[] = [];
+  for (const item of value) {
+    const clean = sanitizeMetaId(item);
+    if (clean && !ids.includes(clean)) {
+      ids.push(clean);
+    }
+  }
+  return ids;
 }
 
 /**
@@ -191,7 +218,7 @@ export function loadMetaFacebookSdk(
 }
 
 /**
- * Parses and validates postMessage notifications emitted by Meta's WhatsApp Embedded Signup popup.
+ * Parses and validates postMessage notifications emitted by Meta's WhatsApp Embedded Signup v4/v5 popup.
  */
 export function parseWhatsAppEmbeddedSignupMessage(
   event: MessageEvent
@@ -214,11 +241,25 @@ export function parseWhatsAppEmbeddedSignupMessage(
   }
 
   const record = parsed as Record<string, unknown>;
-  if (record.type !== 'WA_EMBEDDED_SIGNUP') {
+  const wrapperType = typeof record.type === 'string' ? record.type : '';
+  const eventName =
+    wrapperType === 'WA_EMBEDDED_SIGNUP'
+      ? typeof record.event === 'string'
+        ? record.event
+        : ''
+      : wrapperType;
+
+  if (
+    wrapperType !== 'WA_EMBEDDED_SIGNUP' &&
+    wrapperType !== 'FINISH' &&
+    wrapperType !== 'FINISH_ONLY_WABA' &&
+    wrapperType !== 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING' &&
+    wrapperType !== 'CANCEL' &&
+    wrapperType !== 'ERROR'
+  ) {
     return null;
   }
 
-  const eventName = typeof record.event === 'string' ? record.event : '';
   const data =
     record.data && typeof record.data === 'object' && !Array.isArray(record.data)
       ? (record.data as Record<string, unknown>)
@@ -229,12 +270,28 @@ export function parseWhatsAppEmbeddedSignupMessage(
     eventName === 'FINISH_ONLY_WABA' ||
     eventName === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING'
   ) {
+    const messagingAccountIds = [
+      ...sanitizeMetaIdList(data.messaging_account_ids),
+      ...sanitizeMetaIdList(data.primary_waac_ids),
+    ].filter((id, idx, arr) => arr.indexOf(id) === idx);
+
+    const wabaId = sanitizeMetaId(data.waba_id) ?? messagingAccountIds[0];
+    const isOnBizApp =
+      typeof data.is_on_biz_app === 'boolean'
+        ? data.is_on_biz_app
+        : eventName === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING'
+        ? true
+        : undefined;
+
     return {
       kind: 'finish',
       rawEvent: eventName,
-      wabaId: sanitizeMetaId(data.waba_id),
+      onboardingEvent: eventName,
+      wabaId,
+      ...(messagingAccountIds.length > 0 ? { messagingAccountIds } : {}),
       phoneNumberId: sanitizeMetaId(data.phone_number_id),
       businessPortfolioId: sanitizeMetaId(data.business_id),
+      ...(isOnBizApp !== undefined ? { isOnBizApp } : {}),
     };
   }
 
@@ -259,11 +316,12 @@ export function parseWhatsAppEmbeddedSignupMessage(
 }
 
 /**
- * Invokes FB.login synchronously in the user click gesture (using preloaded SDK) and
- * correlates both the OAuth authorization code and WA_EMBEDDED_SIGNUP session metadata.
+ * Invokes FB.login synchronously in the user click gesture using Embedded Signup v5 extras
+ * and correlates both the OAuth code and WA_EMBEDDED_SIGNUP session metadata.
  */
 export function launchEmbeddedSignupFlow(options: {
   configId: string;
+  featureMode?: EmbeddedSignupFeatureMode;
 }): Promise<EmbeddedSignupLaunchResult> {
   const fb = typeof window !== 'undefined' ? window.FB : undefined;
   if (!fb) {
@@ -271,6 +329,16 @@ export function launchEmbeddedSignupFlow(options: {
       new Error('Meta JavaScript SDK is still loading. Please wait a moment and try again.')
     );
   }
+
+  const extras: EmbeddedSignupExtras =
+    options.featureMode === 'cloud_api_only_v5'
+      ? {
+          version: 'v5',
+          features: [{ name: 'whatsapp_business_app_onboarding', enabled: false }],
+        }
+      : {
+          version: 'v5',
+        };
 
   return new Promise<EmbeddedSignupLaunchResult>((resolve, reject) => {
     let finishMetadata: EmbeddedSignupFinishMetadata = {};
@@ -305,9 +373,12 @@ export function launchEmbeddedSignupFlow(options: {
 
       if (parsed.kind === 'finish') {
         finishMetadata = {
+          onboardingEvent: parsed.onboardingEvent ?? finishMetadata.onboardingEvent,
           wabaId: parsed.wabaId ?? finishMetadata.wabaId,
+          messagingAccountIds: parsed.messagingAccountIds ?? finishMetadata.messagingAccountIds,
           phoneNumberId: parsed.phoneNumberId ?? finishMetadata.phoneNumberId,
           businessPortfolioId: parsed.businessPortfolioId ?? finishMetadata.businessPortfolioId,
+          isOnBizApp: parsed.isOnBizApp ?? finishMetadata.isOnBizApp,
         };
         hasFinishEvent = true;
         if (pendingAuthCode) {
@@ -357,10 +428,7 @@ export function launchEmbeddedSignupFlow(options: {
           config_id: options.configId,
           response_type: 'code',
           override_default_response_type: true,
-          extras: {
-            setup: {},
-            sessionInfoVersion: '3',
-          },
+          extras,
         }
       );
     } catch (err) {
