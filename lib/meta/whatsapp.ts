@@ -788,6 +788,7 @@ export interface WabaPhoneNumberResult {
   verifiedName?: string;
   codeVerificationStatus?: string;
   allNumbersCount: number;
+  allPhoneNumberIds?: string[];
 }
 
 export interface WabaSubscriptionResult {
@@ -996,12 +997,17 @@ export async function fetchWabaPhoneNumbers(params: {
         ? chosen.code_verification_status
         : undefined;
 
+    const allPhoneNumberIds = entries
+      .map((item) => (typeof item.id === 'string' && /^[0-9]{4,32}$/.test(item.id) ? item.id : null))
+      .filter((id): id is string => id !== null);
+
     return {
       phoneNumberId,
       displayPhoneNumber,
       verifiedName,
       codeVerificationStatus,
       allNumbersCount: entries.length,
+      allPhoneNumberIds,
     };
   } catch {
     return { allNumbersCount: 0 };
@@ -1096,6 +1102,8 @@ export interface PhoneNumberCoexistenceStatusResult {
   isOnBizApp?: boolean;
   platformType?: string;
   verifiedByMeta: boolean;
+  timedOut?: boolean;
+  httpStatus?: number;
   errorMessage?: string;
 }
 
@@ -1107,6 +1115,7 @@ export async function fetchPhoneNumberStatus(params: {
   phoneNumberId: string;
   accessToken: string;
   graphApiVersion: string;
+  timeoutMs?: number;
   fetchImpl?: FetchLike;
 }): Promise<PhoneNumberCoexistenceStatusResult> {
   const endpoint = `https://graph.facebook.com/${params.graphApiVersion}/${encodeURIComponent(
@@ -1117,14 +1126,23 @@ export async function fetchPhoneNumberStatus(params: {
     const res = await metaGraphJsonRequest(endpoint, {
       method: 'GET',
       bearerToken: params.accessToken,
+      timeoutMs: params.timeoutMs,
       fetchImpl: params.fetchImpl,
     });
 
     if (!res.ok || !res.body) {
+      const metaErr =
+        res.body && isRecord(res.body.error) && typeof res.body.error.message === 'string'
+          ? redactString(res.body.error.message)
+          : undefined;
       return {
         phoneNumberId: params.phoneNumberId,
         verifiedByMeta: false,
-        errorMessage: `Meta phone number status query returned HTTP ${res.status}`,
+        timedOut: res.status === 408 || res.status === 504,
+        httpStatus: res.status,
+        errorMessage: metaErr
+          ? `Meta phone number status query failed (${res.status}): ${metaErr}`
+          : `Meta phone number status query returned HTTP ${res.status}`,
       };
     }
 
@@ -1149,10 +1167,17 @@ export async function fetchPhoneNumberStatus(params: {
       verifiedByMeta: true,
     };
   } catch (err) {
+    const msg = err instanceof Error ? redactString(err.message) : 'Network failure';
+    const isTimeout =
+      err instanceof Error &&
+      (err.name === 'TimeoutError' ||
+        err.name === 'AbortError' ||
+        /timeout|timed out|aborted/i.test(err.message));
     return {
       phoneNumberId: params.phoneNumberId,
       verifiedByMeta: false,
-      errorMessage: err instanceof Error ? redactString(err.message) : 'Network failure',
+      timedOut: isTimeout,
+      errorMessage: isTimeout ? `Meta status verification timed out (${msg})` : msg,
     };
   }
 }

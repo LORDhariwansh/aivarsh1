@@ -1,11 +1,11 @@
 export const DEFAULT_META_APP_ID =
-  import.meta.env.VITE_META_APP_ID?.trim() || '1101283142266396';
+  import.meta.env?.VITE_META_APP_ID?.trim() || '1101283142266396';
 export const DEFAULT_META_CONFIG_ID =
-  import.meta.env.VITE_META_CONFIG_ID?.trim() || '1827275585242119';
+  import.meta.env?.VITE_META_CONFIG_ID?.trim() || '1827275585242119';
 export const DEFAULT_META_GRAPH_API_VERSION =
-  import.meta.env.VITE_META_GRAPH_API_VERSION?.trim() || 'v26.0';
+  import.meta.env?.VITE_META_GRAPH_API_VERSION?.trim() || 'v26.0';
 export const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL?.trim() || 'https://api.aivarsh.in'
+  import.meta.env?.VITE_API_BASE_URL?.trim() || 'https://api.aivarsh.in'
 ).replace(/\/+$/, '');
 
 const META_SDK_SCRIPT_ID = 'facebook-jssdk';
@@ -24,14 +24,81 @@ interface FacebookLoginStatusResponse {
   authResponse?: FacebookAuthResponse | null;
 }
 
-export type EmbeddedSignupFeatureMode = 'coexistence_v5' | 'cloud_api_only_v5';
+export type EmbeddedSignupFeatureMode =
+  | 'coexistence_v5'
+  | 'coexistence_v4'
+  | 'standard_v5'
+  | 'standard_v4'
+  | 'cloud_api_only_v5';
 
-interface EmbeddedSignupExtras {
-  version: 'v5';
-  features?: Array<{
-    name: 'whatsapp_business_app_onboarding';
-    enabled: boolean;
-  }>;
+export type EmbeddedSignupRequestedMode = 'coexistence' | 'standard';
+export type EmbeddedSignupVersion = 'v5' | 'v4';
+
+export type EmbeddedSignupExtras =
+  | {
+      version: 'v5';
+      setup?: Record<string, unknown>;
+      features?: Array<{
+        name: 'whatsapp_business_app_onboarding';
+        enabled: boolean;
+      }>;
+    }
+  | {
+      version: 'v4';
+      featureType?: 'whatsapp_business_app_onboarding';
+      sessionInfoVersion: '3';
+      setup?: Record<string, unknown>;
+    };
+
+export function resolveFeatureModeMeta(featureMode: EmbeddedSignupFeatureMode = 'coexistence_v5'): {
+  requestedMode: EmbeddedSignupRequestedMode;
+  sdkVersion: EmbeddedSignupVersion;
+} {
+  switch (featureMode) {
+    case 'coexistence_v4':
+      return { requestedMode: 'coexistence', sdkVersion: 'v4' };
+    case 'standard_v4':
+      return { requestedMode: 'standard', sdkVersion: 'v4' };
+    case 'standard_v5':
+    case 'cloud_api_only_v5':
+      return { requestedMode: 'standard', sdkVersion: 'v5' };
+    case 'coexistence_v5':
+    default:
+      return { requestedMode: 'coexistence', sdkVersion: 'v5' };
+  }
+}
+
+export function buildEmbeddedSignupExtras(
+  featureMode: EmbeddedSignupFeatureMode = 'coexistence_v5'
+): EmbeddedSignupExtras {
+  switch (featureMode) {
+    case 'coexistence_v4':
+      return {
+        version: 'v4',
+        featureType: 'whatsapp_business_app_onboarding',
+        sessionInfoVersion: '3',
+        setup: {},
+      };
+    case 'standard_v4':
+      return {
+        version: 'v4',
+        sessionInfoVersion: '3',
+        setup: {},
+      };
+    case 'standard_v5':
+    case 'cloud_api_only_v5':
+      return {
+        version: 'v5',
+        setup: {},
+        features: [{ name: 'whatsapp_business_app_onboarding', enabled: false }],
+      };
+    case 'coexistence_v5':
+    default:
+      return {
+        version: 'v5',
+        setup: {},
+      };
+  }
 }
 
 interface FacebookLoginOptions {
@@ -94,6 +161,9 @@ export type EmbeddedSignupLaunchResult =
   | ({
       status: 'authorized';
       code: string;
+      requestedMode: EmbeddedSignupRequestedMode;
+      sdkVersion: EmbeddedSignupVersion;
+      configId: string;
     } & EmbeddedSignupFinishMetadata)
   | {
       status: 'cancelled';
@@ -316,12 +386,17 @@ export function parseWhatsAppEmbeddedSignupMessage(
 }
 
 /**
- * Invokes FB.login synchronously in the user click gesture using Embedded Signup v5 extras
+ * Invokes FB.login synchronously in the user click gesture using Embedded Signup v4 or v5 extras
  * and correlates both the OAuth code and WA_EMBEDDED_SIGNUP session metadata.
  */
 export function launchEmbeddedSignupFlow(options: {
   configId: string;
   featureMode?: EmbeddedSignupFeatureMode;
+  onPhaseChange?: (
+    phase: 'waiting_for_qr_pairing' | 'completing_onboarding',
+    info?: { currentStep?: string; onboardingEvent?: string }
+  ) => void;
+  signal?: AbortSignal;
 }): Promise<EmbeddedSignupLaunchResult> {
   const fb = typeof window !== 'undefined' ? window.FB : undefined;
   if (!fb) {
@@ -330,15 +405,9 @@ export function launchEmbeddedSignupFlow(options: {
     );
   }
 
-  const extras: EmbeddedSignupExtras =
-    options.featureMode === 'cloud_api_only_v5'
-      ? {
-          version: 'v5',
-          features: [{ name: 'whatsapp_business_app_onboarding', enabled: false }],
-        }
-      : {
-          version: 'v5',
-        };
+  const featureMode = options.featureMode ?? 'coexistence_v5';
+  const { requestedMode, sdkVersion } = resolveFeatureModeMeta(featureMode);
+  const extras = buildEmbeddedSignupExtras(featureMode);
 
   return new Promise<EmbeddedSignupLaunchResult>((resolve, reject) => {
     let finishMetadata: EmbeddedSignupFinishMetadata = {};
@@ -349,12 +418,33 @@ export function launchEmbeddedSignupFlow(options: {
     let settled = false;
     let codeWaitTimer: number | undefined;
 
+    const handleAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({
+        status: 'cancelled',
+        reason: 'Onboarding cancelled in AI VARSH before completing Meta setup.',
+      });
+    };
+
     const cleanup = () => {
       window.removeEventListener('message', handleWindowMessage);
+      if (options.signal) {
+        options.signal.removeEventListener('abort', handleAbort);
+      }
       if (codeWaitTimer !== undefined) {
         window.clearTimeout(codeWaitTimer);
       }
     };
+
+    if (options.signal) {
+      if (options.signal.aborted) {
+        handleAbort();
+        return;
+      }
+      options.signal.addEventListener('abort', handleAbort, { once: true });
+    }
 
     const resolveAuthorized = (code: string) => {
       if (settled) return;
@@ -363,6 +453,9 @@ export function launchEmbeddedSignupFlow(options: {
       resolve({
         status: 'authorized',
         code,
+        requestedMode,
+        sdkVersion,
+        configId: options.configId,
         ...finishMetadata,
       });
     };
@@ -381,6 +474,9 @@ export function launchEmbeddedSignupFlow(options: {
           isOnBizApp: parsed.isOnBizApp ?? finishMetadata.isOnBizApp,
         };
         hasFinishEvent = true;
+        options.onPhaseChange?.('completing_onboarding', {
+          onboardingEvent: parsed.onboardingEvent,
+        });
         if (pendingAuthCode) {
           resolveAuthorized(pendingAuthCode);
         }
@@ -392,12 +488,16 @@ export function launchEmbeddedSignupFlow(options: {
     };
 
     window.addEventListener('message', handleWindowMessage);
+    if (requestedMode === 'coexistence') {
+      options.onPhaseChange?.('waiting_for_qr_pairing');
+    }
 
     try {
       fb.login(
         (response: FacebookLoginStatusResponse) => {
           const code = response.authResponse?.code?.trim();
           if (code) {
+            options.onPhaseChange?.('completing_onboarding');
             if (hasFinishEvent) {
               resolveAuthorized(code);
               return;

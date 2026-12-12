@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
@@ -25,6 +25,9 @@ import {
   DEFAULT_META_GRAPH_API_VERSION,
   launchEmbeddedSignupFlow,
   loadMetaFacebookSdk,
+  type EmbeddedSignupFeatureMode,
+  type EmbeddedSignupRequestedMode,
+  type EmbeddedSignupVersion,
 } from '../lib/metaEmbeddedSignup';
 
 const SAFE_TENANT_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -34,10 +37,21 @@ type IntegrationStatus = 'active' | 'pending_waba_binding' | 'revoked' | 'error'
 type CoexistenceStatus =
   | 'not_applicable'
   | 'pending_verification'
+  | 'active'
   | 'connected'
   | 'offboarded'
   | 'disconnected'
   | 'unconfirmed';
+type OnboardingUiState =
+  | 'not_connected'
+  | 'connecting_to_meta'
+  | 'waiting_for_qr_pairing'
+  | 'completing_onboarding'
+  | 'verifying_coexistence'
+  | 'connected_coexistence_active'
+  | 'connected_standard_cloud_api'
+  | 'verification_failed'
+  | 'onboarding_cancelled';
 type ContactsSyncStatus =
   | 'not_started'
   | 'requested'
@@ -60,6 +74,8 @@ interface IntegrationSummary {
   tenantName?: string;
   status: IntegrationStatus;
   onboardingMethod?: 'oauth' | 'embedded_signup' | 'coexistence';
+  requestedOnboardingMode?: EmbeddedSignupRequestedMode;
+  embeddedSignupVersion?: EmbeddedSignupVersion;
   coexistenceConfirmed?: boolean;
   coexistenceStatus?: CoexistenceStatus;
   isOnBizApp?: boolean;
@@ -97,6 +113,10 @@ interface EmbeddedSignupInitPayload {
   embeddedSignup?: {
     appId: string;
     configId: string;
+    standardConfigId?: string;
+    coexistenceConfigId?: string;
+    defaultMode?: EmbeddedSignupRequestedMode;
+    defaultVersion?: EmbeddedSignupVersion;
     graphApiVersion: string;
     stateToken: string;
     customerSessionToken: string;
@@ -109,6 +129,10 @@ interface EmbeddedSignupCompletePayload {
   success: boolean;
   connected?: boolean;
   coexistenceConfirmed?: boolean;
+  coexistenceStatus?: CoexistenceStatus;
+  coexistenceOffered?: boolean;
+  coexistenceUnavailableReason?: string;
+  verificationTimedOut?: boolean;
   webhookSubscribed?: boolean;
   integration?: IntegrationSummary;
   nextStateToken?: string;
@@ -173,10 +197,14 @@ export const WhatsAppConnectPage: React.FC = () => {
   const [sdkConfig, setSdkConfig] = useState<{
     appId: string;
     configId: string;
+    standardConfigId: string;
+    coexistenceConfigId: string;
     graphApiVersion: string;
   }>({
     appId: DEFAULT_META_APP_ID,
     configId: DEFAULT_META_CONFIG_ID,
+    standardConfigId: DEFAULT_META_CONFIG_ID,
+    coexistenceConfigId: DEFAULT_META_CONFIG_ID,
     graphApiVersion: DEFAULT_META_GRAPH_API_VERSION,
   });
 
@@ -184,7 +212,17 @@ export const WhatsAppConnectPage: React.FC = () => {
   const legacyErrorCode = searchParams.get('code');
   const legacyRequestId = searchParams.get('requestId');
 
-  const [allowCoexistence, setAllowCoexistence] = useState<boolean>(true);
+  const [requestedMode, setRequestedMode] = useState<EmbeddedSignupRequestedMode>('coexistence');
+  const [sdkVersion, setSdkVersion] = useState<EmbeddedSignupVersion>('v5');
+  const [transientState, setTransientState] = useState<
+    | null
+    | 'connecting_to_meta'
+    | 'waiting_for_qr_pairing'
+    | 'completing_onboarding'
+    | 'verifying_coexistence'
+    | 'verification_failed'
+    | 'onboarding_cancelled'
+  >(legacyStatus === 'error' && legacyErrorCode === 'OAUTH_ACCESS_DENIED' ? 'onboarding_cancelled' : null);
   const [syncHistoryConsent, setSyncHistoryConsent] = useState<boolean>(false);
   const [isLoadingStatus, setIsLoadingStatus] = useState<boolean>(true);
   const [isSdkReady, setIsSdkReady] = useState<boolean>(false);
@@ -194,6 +232,8 @@ export const WhatsAppConnectPage: React.FC = () => {
   const [isRequestingSync, setIsRequestingSync] = useState<boolean>(false);
   const [isDisconnecting, setIsDisconnecting] = useState<boolean>(false);
   const [confirmDisconnect, setConfirmDisconnect] = useState<boolean>(false);
+  const launchAbortRef = useRef<AbortController | null>(null);
+  const hasUserSelectedStrategyRef = useRef<boolean>(false);
   const [banner, setBanner] = useState<BannerNotification | null>(() => {
     if (legacyStatus === 'error') {
       return {
@@ -251,8 +291,22 @@ export const WhatsAppConnectPage: React.FC = () => {
       setSdkConfig({
         appId: data.embeddedSignup.appId || DEFAULT_META_APP_ID,
         configId: data.embeddedSignup.configId || DEFAULT_META_CONFIG_ID,
+        standardConfigId:
+          data.embeddedSignup.standardConfigId || data.embeddedSignup.configId || DEFAULT_META_CONFIG_ID,
+        coexistenceConfigId:
+          data.embeddedSignup.coexistenceConfigId ||
+          data.embeddedSignup.configId ||
+          DEFAULT_META_CONFIG_ID,
         graphApiVersion: DEFAULT_META_GRAPH_API_VERSION,
       });
+      if (!hasUserSelectedStrategyRef.current) {
+        if (data.embeddedSignup.defaultMode) {
+          setRequestedMode(data.embeddedSignup.defaultMode);
+        }
+        if (data.embeddedSignup.defaultVersion) {
+          setSdkVersion(data.embeddedSignup.defaultVersion);
+        }
+      }
     },
     []
   );
@@ -368,6 +422,7 @@ export const WhatsAppConnectPage: React.FC = () => {
       return;
     }
     setBanner(null);
+    setTransientState(null);
     setConfirmDisconnect(false);
     setTenantId(cleaned);
     setSearchParams((prev) => {
@@ -377,6 +432,30 @@ export const WhatsAppConnectPage: React.FC = () => {
       next.delete('code');
       next.delete('requestId');
       return next;
+    });
+  };
+
+  const activeFeatureMode: EmbeddedSignupFeatureMode =
+    requestedMode === 'coexistence'
+      ? sdkVersion === 'v4'
+        ? 'coexistence_v4'
+        : 'coexistence_v5'
+      : sdkVersion === 'v4'
+      ? 'standard_v4'
+      : 'standard_v5';
+
+  const activeConfigId =
+    requestedMode === 'coexistence' ? sdkConfig.coexistenceConfigId : sdkConfig.standardConfigId;
+
+  const handleCancelConnecting = () => {
+    launchAbortRef.current?.abort();
+    launchAbortRef.current = null;
+    setIsConnecting(false);
+    setTransientState('onboarding_cancelled');
+    setBanner({
+      tone: 'warning',
+      title: 'Onboarding Cancelled',
+      message: 'WhatsApp Embedded Signup flow was cancelled before completing authorization.',
     });
   };
 
@@ -402,25 +481,42 @@ export const WhatsAppConnectPage: React.FC = () => {
       return;
     }
 
+    launchAbortRef.current?.abort();
+    const controller = new AbortController();
+    launchAbortRef.current = controller;
+
     setBanner(null);
+    setTransientState(null);
     setConfirmDisconnect(false);
     setIsConnecting(true);
+    setTransientState('connecting_to_meta');
 
-    // Launch Meta Embedded Signup v5 synchronously inside user click gesture
+    // Launch Meta Embedded Signup synchronously inside user click gesture
     launchEmbeddedSignupFlow({
-      configId: sdkConfig.configId,
-      featureMode: allowCoexistence ? 'coexistence_v5' : 'cloud_api_only_v5',
+      configId: activeConfigId,
+      featureMode: activeFeatureMode,
+      signal: controller.signal,
+      onPhaseChange: (phase) => {
+        setTransientState(phase === 'waiting_for_qr_pairing' ? 'waiting_for_qr_pairing' : 'completing_onboarding');
+      },
     })
       .then(async (launchResult) => {
+        if (controller.signal.aborted) {
+          return;
+        }
         if (launchResult.status === 'cancelled') {
+          setTransientState('onboarding_cancelled');
           setBanner({
             tone: 'warning',
-            title: 'WhatsApp Setup Cancelled',
+            title: 'Onboarding Cancelled',
             message: launchResult.reason,
           });
           setIsConnecting(false);
+          launchAbortRef.current = null;
           return;
         }
+
+        setTransientState('verifying_coexistence');
 
         const res = await fetch(`${API_BASE_URL}/api/v1/whatsapp-ai/embedded-signup`, {
           method: 'POST',
@@ -434,6 +530,9 @@ export const WhatsAppConnectPage: React.FC = () => {
             tenantId,
             code: launchResult.code,
             state: stateToken,
+            configId: launchResult.configId,
+            requestedMode: launchResult.requestedMode,
+            sdkVersion: launchResult.sdkVersion,
             wabaId: launchResult.wabaId,
             messagingAccountIds: launchResult.messagingAccountIds,
             phoneNumberId: launchResult.phoneNumberId,
@@ -446,9 +545,13 @@ export const WhatsAppConnectPage: React.FC = () => {
 
         const data = (await res.json()) as EmbeddedSignupCompletePayload;
         if (!res.ok || !data.success || !data.integration) {
+          setTransientState('verification_failed');
           setBanner({
             tone: 'error',
-            title: 'Connection Failed',
+            title:
+              res.status === 409
+                ? 'Existing Coexistence Connection Protected'
+                : 'Connection or Verification Failed',
             message:
               data.error?.message ||
               'Failed to exchange authorization code cleanly with Meta. Please try again.',
@@ -456,6 +559,7 @@ export const WhatsAppConnectPage: React.FC = () => {
           });
           await fetchIntegrationStatus(tenantId);
           setIsConnecting(false);
+          launchAbortRef.current = null;
           return;
         }
 
@@ -470,28 +574,52 @@ export const WhatsAppConnectPage: React.FC = () => {
 
         const warningText = data.warnings && data.warnings.length > 0 ? ` ${data.warnings[0]}` : '';
         const verifiedCoexistence = data.integration.coexistenceConfirmed === true;
-        setBanner({
-          tone:
-            data.connected &&
-            data.webhookSubscribed &&
-            (!data.warnings || data.warnings.length === 0)
-              ? 'success'
-              : 'warning',
-          title: verifiedCoexistence
-            ? 'WhatsApp Business App Coexistence Connected'
-            : data.connected
-            ? 'WhatsApp Cloud API Connected'
-            : 'Authorized — Phone Binding Required',
-          message:
-            (verifiedCoexistence
-              ? 'Meta confirmed your phone number is active on both the WhatsApp Business app and Cloud API. Keep WhatsApp Business open on your phone while contacts/history sync finishes.'
-              : 'Your WhatsApp credentials are connected and encrypted on AI VARSH servers.') +
-            warningText,
-          requestId: data.requestId,
-        });
+
+        if (data.verificationTimedOut || data.integration.coexistenceStatus === 'pending_verification') {
+          setTransientState('verification_failed');
+          setBanner({
+            tone: 'warning',
+            title: 'Verification Failed — Coexistence Pending',
+            message:
+              data.warnings?.[0] ||
+              'Meta Graph API did not complete Coexistence verification yet. Use Verify Coexistence Status to retry.',
+            requestId: data.requestId,
+          });
+        } else if (data.coexistenceUnavailableReason) {
+          setTransientState(null);
+          setBanner({
+            tone: 'error',
+            title: 'Meta Did Not Offer Coexistence Option',
+            message: `${data.coexistenceUnavailableReason} Connected safely via Standard Cloud API only — your existing WhatsApp Business mobile setup was not altered. If you expected Coexistence QR pairing, try switching Strategy Version to Embedded Signup v4 Compatibility or check Meta App Review & phone eligibility.`,
+            requestId: data.requestId,
+          });
+        } else {
+          setTransientState(null);
+          setBanner({
+            tone:
+              data.connected &&
+              data.webhookSubscribed &&
+              (!data.warnings || data.warnings.length === 0)
+                ? 'success'
+                : 'warning',
+            title: verifiedCoexistence
+              ? 'Connected – Coexistence Active'
+              : data.connected
+              ? 'Connected – Standard Cloud API'
+              : 'Authorized — Phone Binding Required',
+            message:
+              (verifiedCoexistence
+                ? 'Meta confirmed your phone number is active on both the WhatsApp Business app and Cloud API. Keep WhatsApp Business open on your phone while contacts/history sync finishes.'
+                : 'Your WhatsApp Cloud API credentials are connected and encrypted on AI VARSH servers.') +
+              warningText,
+            requestId: data.requestId,
+          });
+        }
         setIsConnecting(false);
+        launchAbortRef.current = null;
       })
       .catch((err) => {
+        setTransientState('verification_failed');
         setBanner({
           tone: 'error',
           title: 'Embedded Signup Error',
@@ -499,6 +627,7 @@ export const WhatsAppConnectPage: React.FC = () => {
             err instanceof Error ? err.message : 'Unexpected error launching Meta Embedded Signup.',
         });
         setIsConnecting(false);
+        launchAbortRef.current = null;
       });
   };
 
@@ -517,6 +646,7 @@ export const WhatsAppConnectPage: React.FC = () => {
 
     if (action === 'verify_status') {
       setIsVerifyingStatus(true);
+      setTransientState('verifying_coexistence');
     } else {
       setIsRequestingSync(true);
     }
@@ -546,6 +676,10 @@ export const WhatsAppConnectPage: React.FC = () => {
       }
 
       if (!response.ok || !data.success) {
+        if (action === 'verify_status') {
+          setTransientState('verification_failed');
+          await fetchIntegrationStatus(tenantId);
+        }
         setBanner({
           tone: 'error',
           title: action === 'verify_status' ? 'Verification Failed' : 'Synchronization Rejected',
@@ -556,17 +690,18 @@ export const WhatsAppConnectPage: React.FC = () => {
       }
 
       if (action === 'verify_status') {
+        setTransientState(null);
         const confirmed = data.integration?.coexistenceConfirmed === true;
         setBanner({
           tone: confirmed ? 'success' : 'info',
-          title: confirmed ? 'Coexistence Confirmed by Meta' : 'Account Status Refreshed',
+          title: confirmed ? 'Connected – Coexistence Active' : 'Connected – Standard Cloud API',
           message: confirmed
             ? `Meta confirmed is_on_biz_app=true and platform_type=${
                 data.integration?.platformType ?? 'CLOUD_API'
               }.`
             : `Meta reported is_on_biz_app=${String(
                 data.integration?.isOnBizApp ?? false
-              )} and platform_type=${data.integration?.platformType ?? 'unknown'}.`,
+              )} and platform_type=${data.integration?.platformType ?? 'NOT_APPLICABLE'}.`,
           requestId: data.requestId,
         });
       } else {
@@ -637,6 +772,7 @@ export const WhatsAppConnectPage: React.FC = () => {
       }
 
       setIntegration(data.integration ?? null);
+      setTransientState(null);
       if (data.nextStateToken) setStateToken(data.nextStateToken);
       if (data.customerSessionToken) {
         setSessionToken(data.customerSessionToken);
@@ -668,14 +804,90 @@ export const WhatsAppConnectPage: React.FC = () => {
   const isConnected = integration?.status === 'active';
   const isPendingBinding = integration?.status === 'pending_waba_binding';
   const isRevoked = integration?.status === 'revoked';
-  const isCoexistenceConfirmed = integration?.coexistenceConfirmed === true;
+  const isCoexistenceConfirmed =
+    integration?.coexistenceConfirmed === true ||
+    integration?.coexistenceStatus === 'active' ||
+    integration?.coexistenceStatus === 'connected';
+  const isCoexistencePending = integration?.coexistenceStatus === 'pending_verification';
   const isCoexistenceOffboarded = integration?.coexistenceStatus === 'offboarded';
   const hasDisconnectableRecord = isConnected || isPendingBinding;
+
+  const currentUiState: OnboardingUiState = transientState
+    ? transientState
+    : isVerifyingStatus
+    ? 'verifying_coexistence'
+    : isConnected && isCoexistenceConfirmed
+    ? 'connected_coexistence_active'
+    : isConnected && isCoexistencePending
+    ? 'verification_failed'
+    : isConnected
+    ? 'connected_standard_cloud_api'
+    : 'not_connected';
+
+  const uiStateMeta: Record<
+    OnboardingUiState,
+    { label: string; badgeClass: string; subtitle: string }
+  > = {
+    not_connected: {
+      label: 'Not Connected',
+      badgeClass: 'bg-violet-500/15 border-violet-400/30 text-lavender',
+      subtitle:
+        'Connect your existing WhatsApp Business mobile app number (v2.24.17+) or a Cloud API number using Meta Embedded Signup.',
+    },
+    connecting_to_meta: {
+      label: 'Connecting to Meta',
+      badgeClass: 'bg-sky-500/15 border-sky-400/35 text-sky-200',
+      subtitle: 'Opening Facebook Login for Business popup and initializing Meta Embedded Signup session...',
+    },
+    waiting_for_qr_pairing: {
+      label: 'Waiting for QR Pairing',
+      badgeClass: 'bg-amber-500/15 border-amber-400/35 text-amber-200',
+      subtitle:
+        'Select "Connect your existing WhatsApp Business app" inside the Meta window and scan the QR code from your phone if prompted.',
+    },
+    completing_onboarding: {
+      label: 'Completing Onboarding',
+      badgeClass: 'bg-indigo-500/20 border-indigo-400/40 text-indigo-200',
+      subtitle: 'Receiving Meta authorization code, exchanging server credentials, and subscribing WABA webhooks...',
+    },
+    verifying_coexistence: {
+      label: 'Verifying Coexistence',
+      badgeClass: 'bg-violet-500/20 border-violet-400/40 text-lavender',
+      subtitle:
+        'Querying Meta Graph API directly for is_on_biz_app and platform_type before confirming Coexistence status...',
+    },
+    connected_coexistence_active: {
+      label: 'Connected – Coexistence Active',
+      badgeClass: 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300',
+      subtitle:
+        'WhatsApp Business App and AI VARSH Cloud API are both active. Mobile 1:1 replies mirror via smb_message_echoes with zero AI reply loops.',
+    },
+    connected_standard_cloud_api: {
+      label: 'Connected – Standard Cloud API',
+      badgeClass: 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200',
+      subtitle:
+        'Standard Cloud API webhook routing and Gemini automation are connected. WhatsApp Business App Coexistence is NOT active for this number.',
+    },
+    verification_failed: {
+      label: 'Verification Failed',
+      badgeClass: 'bg-rose-500/15 border-rose-400/35 text-rose-200',
+      subtitle:
+        'Meta Graph API Coexistence verification did not confirm is_on_biz_app=true or timed out. Click Verify Coexistence Status to retry.',
+    },
+    onboarding_cancelled: {
+      label: 'Onboarding Cancelled',
+      badgeClass: 'bg-amber-500/15 border-amber-400/35 text-amber-200',
+      subtitle:
+        'Meta Embedded Signup was cancelled or closed before completion. Existing credentials were not altered.',
+    },
+  };
+
+  const activeStateInfo = uiStateMeta[currentUiState];
   const showCoexistenceSyncCard =
     hasDisconnectableRecord &&
     (isCoexistenceConfirmed ||
       integration?.onboardingMethod === 'coexistence' ||
-      integration?.coexistenceStatus === 'pending_verification' ||
+      isCoexistencePending ||
       integration?.coexistenceStatus === 'unconfirmed' ||
       isCoexistenceOffboarded);
 
@@ -706,7 +918,7 @@ export const WhatsAppConnectPage: React.FC = () => {
           ? 'WhatsApp Cloud API Connected'
           : 'Connect Your Existing WhatsApp Business App'
       }
-      summary="Connect your existing WhatsApp Business app phone number to AI VARSH using Meta Embedded Signup v5 — keep WhatsApp Business on your phone for normal 1:1 conversations without uninstalling or losing chats."
+      summary="Connect your existing WhatsApp Business app phone number to AI VARSH using Meta Embedded Signup (v5 / v4 compatibility) — keep WhatsApp Business on your phone for normal 1:1 conversations without uninstalling or losing chats."
       lastUpdated="December 11, 2026"
       seoTitle="Connect WhatsApp Business App Coexistence | AI VARSH"
       seoDescription="Connect an existing WhatsApp Business app number to AI VARSH via Meta Coexistence without losing mobile app access, contacts, or 1:1 messaging."
@@ -852,52 +1064,35 @@ export const WhatsAppConnectPage: React.FC = () => {
                     : 'No WhatsApp Account Connected'}
                 </h2>
                 <span
-                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-mono uppercase tracking-wider border ${
-                    isConnected
-                      ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-300'
-                      : isPendingBinding
-                      ? 'bg-amber-500/15 border-amber-400/35 text-amber-300'
-                      : isRevoked
-                      ? 'bg-white/[0.06] border-white/15 text-text-secondary'
-                      : 'bg-violet-500/15 border-violet-400/30 text-lavender'
-                  }`}
+                  data-testid="connection-state-badge"
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-mono uppercase tracking-wider border ${activeStateInfo.badgeClass}`}
                 >
-                  {isConnected
-                    ? 'Connected'
-                    : isPendingBinding
-                    ? 'Pending Setup'
-                    : isRevoked
-                    ? 'Disconnected'
-                    : 'Not Connected'}
+                  {activeStateInfo.label}
                 </span>
                 {hasDisconnectableRecord && (
                   <span
                     className={`px-2.5 py-0.5 rounded-full text-[11px] font-mono uppercase tracking-wider border ${
                       isCoexistenceConfirmed
                         ? 'bg-violet-500/20 border-violet-400/40 text-lavender'
-                        : isCoexistenceOffboarded
+                        : isCoexistenceOffboarded || isCoexistencePending
                         ? 'bg-amber-500/15 border-amber-400/35 text-amber-300'
                         : 'bg-white/[0.05] border-white/10 text-text-dim'
                     }`}
                   >
                     {isCoexistenceConfirmed
-                      ? 'App + AI Coexistence Verified'
+                      ? 'Coexistence Verified'
                       : isCoexistenceOffboarded
                       ? 'Coexistence Offboarded'
-                      : integration?.coexistenceStatus === 'pending_verification'
-                      ? 'Coexistence Pending'
+                      : isCoexistencePending
+                      ? 'Pending Meta Verification'
                       : integration?.coexistenceStatus === 'unconfirmed'
                       ? 'Coexistence Unconfirmed'
-                      : 'Cloud API Standard'}
+                      : 'Coexistence: not_applicable'}
                   </span>
                 )}
               </div>
               <p className="text-sm text-text-secondary font-light mt-1.5 max-w-2xl">
-                {isCoexistenceConfirmed
-                  ? 'WhatsApp Business App and AI VARSH Cloud API are connected together. Mobile 1:1 replies are mirrored safely without AI reply loops.'
-                  : isConnected
-                  ? 'Incoming WhatsApp messages to this number route through AI VARSH webhook verification and Gemini automation.'
-                  : 'Connect your existing WhatsApp Business mobile app number (v2.24.17+) or a Cloud API number using Meta Embedded Signup v5.'}
+                {activeStateInfo.subtitle}
               </p>
             </div>
           </div>
@@ -912,18 +1107,34 @@ export const WhatsAppConnectPage: React.FC = () => {
               {isConnecting ? (
                 <>
                   <Loader2 size={14} className="animate-spin" />
-                  <span>Connecting via Meta v5...</span>
+                  <span>{activeStateInfo.label}...</span>
                 </>
               ) : (
                 <>
                   <MessageSquare size={14} />
                   <span>
-                    {isConnected ? 'Reconnect WhatsApp Business' : 'Connect WhatsApp Business'}
+                    {isConnected
+                      ? requestedMode === 'coexistence'
+                        ? 'Reconnect via Coexistence'
+                        : 'Reconnect Standard Cloud API'
+                      : requestedMode === 'coexistence'
+                      ? 'Connect WhatsApp Business App'
+                      : 'Connect Standard Cloud API'}
                   </span>
                   <ArrowRight size={14} />
                 </>
               )}
             </button>
+
+            {isConnecting && (
+              <button
+                type="button"
+                onClick={handleCancelConnecting}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-full bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-xs font-mono text-amber-200 transition-colors cursor-pointer"
+              >
+                <span>Cancel Onboarding</span>
+              </button>
+            )}
 
             {hasDisconnectableRecord && (
               <button
@@ -955,39 +1166,79 @@ export const WhatsAppConnectPage: React.FC = () => {
           </div>
         </div>
 
-        {/* Onboarding Preferences & Consent Checkboxes */}
-        <div className="mt-5 p-4 rounded-xl bg-black/25 border border-white/[0.07] space-y-2.5 text-xs text-text-secondary">
-          <label className="flex items-start gap-2.5 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={allowCoexistence}
-              onChange={(e) => setAllowCoexistence(e.target.checked)}
-              className="mt-0.5 rounded border-white/25 bg-black/50 text-violet-500 focus:ring-violet-500"
-            />
-            <span>
-              <span className="text-white font-medium">
-                Connect existing WhatsApp Business App (Coexistence v5)
-              </span>{' '}
-              — Recommended so you keep normal 1:1 messaging on your mobile app. Uncheck only for a
-              dedicated Cloud-API-only number.
-            </span>
-          </label>
-          <label className="flex items-start gap-2.5 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={syncHistoryConsent}
-              onChange={(e) => setSyncHistoryConsent(e.target.checked)}
-              className="mt-0.5 rounded border-white/25 bg-black/50 text-violet-500 focus:ring-violet-500"
-            />
-            <span>
-              <span className="text-white font-medium">
-                I consent to import up to 6 months (180 days) of existing 1:1 WhatsApp chat history
-              </span>{' '}
-              (optional; contacts still sync separately via{' '}
-              <span className="font-mono text-lavender">smb_app_state_sync</span> and historical
-              messages never trigger AI replies).
-            </span>
-          </label>
+        {/* Onboarding Strategy Selector & Consent Checkboxes */}
+        <div className="mt-5 p-4 rounded-xl bg-black/25 border border-white/[0.07] space-y-3 text-xs text-text-secondary">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <label className="space-y-1 block">
+              <span className="text-[11px] font-mono uppercase tracking-wider text-lavender">
+                Onboarding Mode
+              </span>
+              <select
+                value={requestedMode}
+                disabled={isConnecting}
+                onChange={(e) => {
+                  hasUserSelectedStrategyRef.current = true;
+                  setRequestedMode(
+                    e.target.value === 'standard' ? 'standard' : 'coexistence'
+                  );
+                }}
+                className="w-full px-3 py-2 rounded-lg bg-black/50 border border-white/15 text-xs font-mono text-white focus:outline-none focus:border-violet-400/60"
+              >
+                <option value="coexistence">
+                  WhatsApp Business App Coexistence (Keep Mobile App + QR Pairing)
+                </option>
+                <option value="standard">
+                  Standard WhatsApp Cloud API Only (Dedicated Number)
+                </option>
+              </select>
+            </label>
+
+            <label className="space-y-1 block">
+              <span className="text-[11px] font-mono uppercase tracking-wider text-lavender">
+                Meta Embedded Signup Strategy Version
+              </span>
+              <select
+                value={sdkVersion}
+                disabled={isConnecting}
+                onChange={(e) => {
+                  hasUserSelectedStrategyRef.current = true;
+                  setSdkVersion(e.target.value === 'v4' ? 'v4' : 'v5');
+                }}
+                className="w-full px-3 py-2 rounded-lg bg-black/50 border border-white/15 text-xs font-mono text-white focus:outline-none focus:border-violet-400/60"
+              >
+                <option value="v5">Embedded Signup v5 (version: v5, setup: {'{}'})</option>
+                <option value="v4">
+                  Embedded Signup v4 Compatibility (featureType + sessionInfoVersion: 3)
+                </option>
+              </select>
+            </label>
+          </div>
+
+          {requestedMode === 'standard' && isCoexistenceConfirmed && (
+            <p className="text-[11px] font-mono text-amber-200">
+              Note: Standard Cloud API onboarding cannot overwrite an active Coexistence
+              integration. Disconnect Coexistence first if you want to switch to Cloud-API-only.
+            </p>
+          )}
+
+          {requestedMode === 'coexistence' && (
+            <label className="flex items-start gap-2.5 cursor-pointer select-none pt-1">
+              <input
+                type="checkbox"
+                checked={syncHistoryConsent}
+                onChange={(e) => setSyncHistoryConsent(e.target.checked)}
+                className="mt-0.5 rounded border-white/25 bg-black/50 text-violet-500 focus:ring-violet-500"
+              />
+              <span>
+                <span className="text-white font-medium">
+                  I consent to import up to 6 months (180 days) of existing 1:1 WhatsApp chat history
+                </span>{' '}
+                (optional; contacts still sync separately via{' '}
+                <span className="font-mono text-lavender">smb_app_state_sync</span> and historical
+                messages never trigger AI replies).
+              </span>
+            </label>
+          )}
         </div>
 
         {/* Inline Disconnect Confirmation */}
@@ -1188,8 +1439,8 @@ export const WhatsAppConnectPage: React.FC = () => {
 
         <div className="mt-4 pt-4 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-3 text-xs text-text-dim font-mono">
           <span>
-            Meta App: {sdkConfig.appId} · Config: {sdkConfig.configId} · Embedded Signup v5 (SDK{' '}
-            {sdkConfig.graphApiVersion})
+            Meta App: {sdkConfig.appId} · Config: {activeConfigId} · Embedded Signup{' '}
+            {sdkVersion} ({requestedMode}) · SDK {sdkConfig.graphApiVersion}
           </span>
           <span>
             Token Expiry:{' '}

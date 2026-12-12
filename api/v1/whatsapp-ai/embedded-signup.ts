@@ -40,11 +40,14 @@ import {
   verifySignedTenantSessionToken,
 } from '../../../lib/security.js';
 import {
+  IntegrationCoexistenceProtectionError,
   IntegrationOwnershipConflictError,
   PersistenceUnavailableError,
   resolvePostgresPersistence,
   type BackendPersistence,
   type CoexistenceStatus,
+  type EmbeddedSignupRequestedMode,
+  type EmbeddedSignupVersion,
   type OnboardingMethod,
 } from '../../../lib/storage.js';
 
@@ -65,6 +68,9 @@ interface EmbeddedSignupPostBody {
   phoneNumberId?: unknown;
   businessPortfolioId?: unknown;
   onboardingEvent?: unknown;
+  requestedMode?: unknown;
+  sdkVersion?: unknown;
+  configId?: unknown;
   isOnBizApp?: unknown;
   syncHistoryConsent?: unknown;
 }
@@ -96,28 +102,37 @@ function extractValidMetaIdArray(value: unknown): string[] {
 
 function evaluateCoexistenceVerification(params: {
   verifiedByMeta: boolean;
+  timedOut?: boolean;
   isOnBizApp?: boolean;
   platformType?: string;
+  onboardingEvent?: string;
+  requestedMode?: EmbeddedSignupRequestedMode;
   clientCoexistenceHint: boolean;
 }): {
   onboardingMethod: OnboardingMethod;
   coexistenceConfirmed: boolean;
   coexistenceStatus: CoexistenceStatus;
 } {
+  // Never assume Coexistence without Meta Graph API confirmation.
+  // If verification cannot be completed (timeout / Graph API error), mark pending_verification.
   if (!params.verifiedByMeta) {
+    const hintedCoexistence =
+      params.clientCoexistenceHint || params.requestedMode === 'coexistence';
     return {
-      onboardingMethod: 'embedded_signup',
+      onboardingMethod: hintedCoexistence ? 'coexistence' : 'embedded_signup',
       coexistenceConfirmed: false,
-      coexistenceStatus: params.clientCoexistenceHint ? 'unconfirmed' : 'not_applicable',
+      coexistenceStatus: 'pending_verification',
     };
   }
 
+  // Standard Cloud API FINISH / FINISH_ONLY_WABA without Meta is_on_biz_app=true
+  // MUST NOT be marked as Coexistence.
   if (params.isOnBizApp === true) {
     if (!params.platformType || params.platformType === 'CLOUD_API') {
       return {
         onboardingMethod: 'coexistence',
         coexistenceConfirmed: true,
-        coexistenceStatus: 'connected',
+        coexistenceStatus: 'active',
       };
     }
     return {
@@ -127,10 +142,11 @@ function evaluateCoexistenceVerification(params: {
     };
   }
 
+  // Meta returned is_on_biz_app=false (or platform_type=NOT_APPLICABLE): number is Standard Cloud API only.
   return {
     onboardingMethod: 'embedded_signup',
     coexistenceConfirmed: false,
-    coexistenceStatus: params.clientCoexistenceHint ? 'unconfirmed' : 'not_applicable',
+    coexistenceStatus: 'not_applicable',
   };
 }
 
@@ -270,6 +286,16 @@ async function handleGetStatusAndInit(
   const isHttps = url.protocol === 'https:' || oauthConfig.isProduction;
   const cookieHeader = buildTenantSessionCookieHeader(customerSessionToken, { isHttps });
 
+  const standardConfigId = oauthConfig.metaOAuthConfigId ?? DEFAULT_EMBEDDED_SIGNUP_CONFIG_ID;
+  const coexistenceConfigId =
+    oauthConfig.metaCoexistenceConfigId ??
+    oauthConfig.metaOAuthConfigId ??
+    DEFAULT_EMBEDDED_SIGNUP_CONFIG_ID;
+  const activeConfigId =
+    oauthConfig.metaEmbeddedSignupMode === 'coexistence'
+      ? coexistenceConfigId
+      : standardConfigId;
+
   return jsonResponse(
     ctx,
     200,
@@ -281,7 +307,11 @@ async function handleGetStatusAndInit(
       integration,
       embeddedSignup: {
         appId: oauthConfig.metaAppId,
-        configId: oauthConfig.metaOAuthConfigId ?? DEFAULT_EMBEDDED_SIGNUP_CONFIG_ID,
+        configId: activeConfigId,
+        standardConfigId,
+        coexistenceConfigId,
+        defaultMode: oauthConfig.metaEmbeddedSignupMode,
+        defaultVersion: oauthConfig.metaEmbeddedSignupVersion,
         graphApiVersion: oauthConfig.metaGraphApiVersion,
         stateToken,
         customerSessionToken,
@@ -397,6 +427,64 @@ async function handleCompleteEmbeddedSignup(
     typeof body.businessPortfolioId === 'string' ? body.businessPortfolioId.trim() : undefined;
   const onboardingEvent =
     typeof body.onboardingEvent === 'string' ? body.onboardingEvent.trim() : undefined;
+  const rawRequestedMode =
+    typeof body.requestedMode === 'string' ? body.requestedMode.trim().toLowerCase() : undefined;
+  if (
+    rawRequestedMode !== undefined &&
+    rawRequestedMode !== 'coexistence' &&
+    rawRequestedMode !== 'standard'
+  ) {
+    return errorResponse(
+      ctx,
+      400,
+      'UNSUPPORTED_EMBEDDED_SIGNUP_CONFIG',
+      'Unsupported Embedded Signup onboarding mode. Expected "coexistence" or "standard".'
+    );
+  }
+  const requestedMode: EmbeddedSignupRequestedMode | undefined =
+    rawRequestedMode === 'coexistence' || rawRequestedMode === 'standard'
+      ? rawRequestedMode
+      : undefined;
+
+  const rawSdkVersion =
+    typeof body.sdkVersion === 'string' ? body.sdkVersion.trim().toLowerCase() : undefined;
+  if (rawSdkVersion !== undefined && rawSdkVersion !== 'v5' && rawSdkVersion !== 'v4') {
+    return errorResponse(
+      ctx,
+      400,
+      'UNSUPPORTED_EMBEDDED_SIGNUP_CONFIG',
+      'Unsupported Embedded Signup version. Expected "v5" or "v4".'
+    );
+  }
+  const sdkVersion: EmbeddedSignupVersion =
+    rawSdkVersion === 'v4'
+      ? 'v4'
+      : rawSdkVersion === 'v5'
+      ? 'v5'
+      : oauthConfig.metaEmbeddedSignupVersion;
+
+  const rawConfigId = typeof body.configId === 'string' ? body.configId.trim() : undefined;
+  if (body.configId !== undefined) {
+    const allowedConfigIds = new Set<string>([
+      oauthConfig.metaOAuthConfigId ?? DEFAULT_EMBEDDED_SIGNUP_CONFIG_ID,
+      ...(oauthConfig.metaCoexistenceConfigId ? [oauthConfig.metaCoexistenceConfigId] : []),
+    ]);
+    if (!rawConfigId || !isValidMetaNumericId(rawConfigId) || !allowedConfigIds.has(rawConfigId)) {
+      logger.warn('embedded_signup_unsupported_config_id', {
+        tenantId,
+        hasValidFormat: Boolean(rawConfigId && isValidMetaNumericId(rawConfigId)),
+      });
+      return errorResponse(
+        ctx,
+        400,
+        'UNSUPPORTED_EMBEDDED_SIGNUP_CONFIG',
+        'Invalid or unsupported Meta Embedded Signup configuration ID.'
+      );
+    }
+  }
+
+  // Only treat FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING (or explicit boolean hint when combined with Meta check)
+  // as a coexistence hint — never misclassify standard FINISH / FINISH_ONLY_WABA as Coexistence.
   const clientIsOnBizApp = body.isOnBizApp === true;
   const syncHistoryConsent = body.syncHistoryConsent === true;
   const clientCoexistenceHint =
@@ -413,6 +501,35 @@ async function handleCompleteEmbeddedSignup(
       'INVALID_META_IDENTIFIER',
       'Supplied Meta WhatsApp Business or Portfolio ID has an invalid format.'
     );
+  }
+
+  // Enforce Section 11 Test 14 before touching Meta tokens or DB:
+  // Standard Cloud API onboarding cannot overwrite an existing active, Meta-verified Coexistence integration.
+  if (persistence.getIntegrationSummary) {
+    const existingIntegration = await persistence.getIntegrationSummary(tenantId);
+    const hasVerifiedCoexistence =
+      existingIntegration &&
+      existingIntegration.status === 'active' &&
+      (existingIntegration.coexistenceConfirmed === true ||
+        existingIntegration.coexistenceStatus === 'active' ||
+        existingIntegration.coexistenceStatus === 'connected');
+    if (
+      hasVerifiedCoexistence &&
+      (requestedMode === 'standard' ||
+        (onboardingEvent !== undefined && onboardingEvent !== 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING'))
+    ) {
+      logger.warn('embedded_signup_coexistence_overwrite_blocked', {
+        tenantId,
+        requestedMode: requestedMode ?? 'unspecified',
+        onboardingEvent: onboardingEvent ?? 'unspecified',
+      });
+      return errorResponse(
+        ctx,
+        409,
+        'COEXISTENCE_OVERWRITE_BLOCKED',
+        'This workspace already has an active verified WhatsApp Business App Coexistence connection. Disconnect Coexistence explicitly before connecting via Standard Cloud API.'
+      );
+    }
   }
 
   // Exchange authorization code server-side WITHOUT redirect_uri (per Meta Embedded Signup JS SDK spec)
@@ -509,6 +626,25 @@ async function handleCompleteEmbeddedSignup(
       );
     }
 
+    if (
+      rawPhoneNumberId &&
+      phoneDetails.allPhoneNumberIds &&
+      phoneDetails.allPhoneNumberIds.length > 0 &&
+      !phoneDetails.allPhoneNumberIds.includes(rawPhoneNumberId)
+    ) {
+      logger.warn('embedded_signup_phone_waba_mismatch', {
+        tenantId,
+        wabaId: resolvedWabaId,
+        phoneNumberId: rawPhoneNumberId,
+      });
+      return errorResponse(
+        ctx,
+        400,
+        'PHONE_NUMBER_NOT_IN_WABA',
+        'Supplied phone_number_id does not belong to the authorized WhatsApp Business Account.'
+      );
+    }
+
     if (!resolvedPhoneNumberId) {
       warnings.push(
         'WhatsApp Business Account authorized, but no active phone_number_id was returned yet.'
@@ -527,10 +663,15 @@ async function handleCompleteEmbeddedSignup(
   let coexistenceEval: ReturnType<typeof evaluateCoexistenceVerification> = {
     onboardingMethod: 'embedded_signup',
     coexistenceConfirmed: false,
-    coexistenceStatus: clientCoexistenceHint ? 'unconfirmed' : 'not_applicable',
+    coexistenceStatus:
+      requestedMode === 'coexistence' || clientCoexistenceHint
+        ? 'pending_verification'
+        : 'not_applicable',
   };
   let metaIsOnBizApp: boolean | undefined;
   let metaPlatformType: string | undefined;
+  let metaVerifiedByGraph = false;
+  let verificationTimedOut = false;
 
   if (resolvedPhoneNumberId) {
     const phoneStatus = await fetchPhoneNumberStatus({
@@ -541,21 +682,37 @@ async function handleCompleteEmbeddedSignup(
     });
     metaIsOnBizApp = phoneStatus.isOnBizApp;
     metaPlatformType = phoneStatus.platformType;
+    metaVerifiedByGraph = phoneStatus.verifiedByMeta;
+    verificationTimedOut = phoneStatus.timedOut === true;
     displayPhoneNumber = displayPhoneNumber ?? phoneStatus.displayPhoneNumber;
     businessName = businessName ?? phoneStatus.verifiedName;
 
     coexistenceEval = evaluateCoexistenceVerification({
       verifiedByMeta: phoneStatus.verifiedByMeta,
+      timedOut: phoneStatus.timedOut,
       isOnBizApp: phoneStatus.isOnBizApp,
       platformType: phoneStatus.platformType,
+      onboardingEvent,
+      requestedMode,
       clientCoexistenceHint,
     });
 
-    if (clientCoexistenceHint && !coexistenceEval.coexistenceConfirmed) {
+    if (!phoneStatus.verifiedByMeta) {
+      warnings.push(
+        phoneStatus.timedOut
+          ? 'Meta Graph API status verification timed out; Coexistence status is set to pending_verification until verification succeeds.'
+          : `Meta Graph API status verification failed (${phoneStatus.errorMessage ?? 'unknown error'}); Coexistence status is pending_verification.`
+      );
+    } else if (
+      (requestedMode === 'coexistence' || clientCoexistenceHint) &&
+      !coexistenceEval.coexistenceConfirmed
+    ) {
       warnings.push(
         coexistenceEval.coexistenceStatus === 'pending_verification'
           ? `Meta reported is_on_biz_app=true with platform_type=${metaPlatformType ?? 'unknown'}. Coexistence requires platform_type=CLOUD_API.`
-          : 'Coexistence onboarding event was received, but Meta Graph API has not yet confirmed is_on_biz_app=true and platform_type=CLOUD_API.'
+          : `Meta did not confirm WhatsApp Business App Coexistence (event=${onboardingEvent ?? 'unknown'}, is_on_biz_app=${String(
+              metaIsOnBizApp ?? false
+            )}, platform_type=${metaPlatformType ?? 'NOT_APPLICABLE'}). Connected via Standard Cloud API only.`
       );
     }
   }
@@ -575,13 +732,20 @@ async function handleCompleteEmbeddedSignup(
       displayPhoneNumber,
       webhookSubscribed,
       onboardingMethod: coexistenceEval.onboardingMethod,
+      requestedOnboardingMode: requestedMode,
+      embeddedSignupVersion: sdkVersion,
+      protectExistingCoexistence: true,
       receivedAt: new Date(nowMs).toISOString(),
       accessToken: tokenResult.accessToken,
     });
   } catch (err) {
-    if (err instanceof IntegrationOwnershipConflictError) {
-      logger.warn('embedded_signup_ownership_conflict', {
+    if (
+      err instanceof IntegrationOwnershipConflictError ||
+      err instanceof IntegrationCoexistenceProtectionError
+    ) {
+      logger.warn('embedded_signup_conflict', {
         tenantId,
+        code: err.code,
         wabaId: resolvedWabaId,
         phoneNumberId: resolvedPhoneNumberId,
       });
@@ -604,6 +768,8 @@ async function handleCompleteEmbeddedSignup(
   if (persistence.updateCoexistenceState) {
     await persistence.updateCoexistenceState(tenantId, {
       onboardingMethod: coexistenceEval.onboardingMethod,
+      requestedOnboardingMode: requestedMode,
+      embeddedSignupVersion: sdkVersion,
       coexistenceConfirmed: coexistenceEval.coexistenceConfirmed,
       coexistenceStatus: coexistenceEval.coexistenceStatus,
       isOnBizApp: metaIsOnBizApp,
@@ -699,6 +865,17 @@ async function handleCompleteEmbeddedSignup(
   const url = new URL(ctx.request.url);
   const isHttps = url.protocol === 'https:' || oauthConfig.isProduction;
 
+  const coexistenceUnavailableReason =
+    requestedMode === 'coexistence' &&
+    !coexistenceEval.coexistenceConfirmed &&
+    metaVerifiedByGraph
+      ? `Meta completed ${
+          onboardingEvent ?? 'standard'
+        } flow without WhatsApp Business App Coexistence (is_on_biz_app=${String(
+          metaIsOnBizApp ?? false
+        )}, platform_type=${metaPlatformType ?? 'NOT_APPLICABLE'}).`
+      : undefined;
+
   return jsonResponse(
     ctx,
     200,
@@ -708,12 +885,18 @@ async function handleCompleteEmbeddedSignup(
       tenantId,
       connected: persistenceResult.status === 'active',
       coexistenceConfirmed: coexistenceEval.coexistenceConfirmed,
+      coexistenceStatus: coexistenceEval.coexistenceStatus,
+      coexistenceOffered: coexistenceEval.coexistenceConfirmed,
+      verificationTimedOut,
+      ...(coexistenceUnavailableReason ? { coexistenceUnavailableReason } : {}),
       webhookSubscribed: Boolean(persistenceResult.webhookSubscribed),
       integration: latestSummary ?? {
         integrationId: persistenceResult.integrationId,
         tenantId,
         status: persistenceResult.status,
         onboardingMethod: coexistenceEval.onboardingMethod,
+        requestedOnboardingMode: requestedMode,
+        embeddedSignupVersion: sdkVersion,
         coexistenceConfirmed: coexistenceEval.coexistenceConfirmed,
         coexistenceStatus: coexistenceEval.coexistenceStatus,
         isOnBizApp: metaIsOnBizApp,
@@ -840,18 +1023,27 @@ async function handlePatchAction(
       fetchImpl: deps.fetchImpl,
     });
     if (!phoneStatus.verifiedByMeta) {
+      await persistence.updateCoexistenceState(tenantId, {
+        onboardingMethod: syncCtx.onboardingMethod,
+        coexistenceConfirmed: false,
+        coexistenceStatus: 'pending_verification',
+        isOnBizApp: syncCtx.isOnBizApp,
+        platformType: syncCtx.platformType,
+      });
       return errorResponse(
         ctx,
-        502,
-        'META_STATUS_VERIFICATION_FAILED',
+        phoneStatus.timedOut ? 504 : 502,
+        phoneStatus.timedOut ? 'META_VERIFICATION_TIMEOUT' : 'META_STATUS_VERIFICATION_FAILED',
         phoneStatus.errorMessage ?? 'Unable to verify phone number status with Meta Graph API.'
       );
     }
 
     const evalRes = evaluateCoexistenceVerification({
       verifiedByMeta: true,
+      timedOut: false,
       isOnBizApp: phoneStatus.isOnBizApp,
       platformType: phoneStatus.platformType,
+      requestedMode: syncCtx.onboardingMethod === 'coexistence' ? 'coexistence' : undefined,
       clientCoexistenceHint: syncCtx.onboardingMethod === 'coexistence',
     });
 

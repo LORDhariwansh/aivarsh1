@@ -19,6 +19,9 @@ export interface BaseRuntimeConfig {
   allowedOrigins: Set<string>;
 }
 
+export type MetaEmbeddedSignupMode = 'coexistence' | 'standard';
+export type MetaEmbeddedSignupVersion = 'v5' | 'v4';
+
 export interface MetaOAuthConfig extends BaseRuntimeConfig {
   metaAppId: string;
   metaAppSecret: string;
@@ -26,6 +29,9 @@ export interface MetaOAuthConfig extends BaseRuntimeConfig {
   metaGraphApiVersion: string;
   oauthStateSecret: string;
   metaOAuthConfigId?: string;
+  metaCoexistenceConfigId?: string;
+  metaEmbeddedSignupMode: MetaEmbeddedSignupMode;
+  metaEmbeddedSignupVersion: MetaEmbeddedSignupVersion;
   databaseUrl?: string;
   tokenEncryptionKey?: string;
 }
@@ -217,6 +223,25 @@ export function getMetaOAuthConfig(env: EnvSource = process.env): MetaOAuthConfi
     : undefined;
 
   const metaOAuthConfigId = readNonEmpty(env, 'META_OAUTH_CONFIG_ID');
+  const metaCoexistenceConfigId = readNonEmpty(env, 'META_COEXISTENCE_CONFIG_ID');
+
+  const rawSignupMode = readNonEmpty(env, 'META_EMBEDDED_SIGNUP_MODE')?.toLowerCase();
+  if (rawSignupMode && rawSignupMode !== 'coexistence' && rawSignupMode !== 'standard') {
+    throw new ConfigError('META_EMBEDDED_SIGNUP_MODE must be either "coexistence" or "standard"', [
+      'META_EMBEDDED_SIGNUP_MODE',
+    ]);
+  }
+  const metaEmbeddedSignupMode: MetaEmbeddedSignupMode =
+    rawSignupMode === 'standard' ? 'standard' : 'coexistence';
+
+  const rawSignupVersion = readNonEmpty(env, 'META_EMBEDDED_SIGNUP_VERSION')?.toLowerCase();
+  if (rawSignupVersion && rawSignupVersion !== 'v5' && rawSignupVersion !== 'v4') {
+    throw new ConfigError('META_EMBEDDED_SIGNUP_VERSION must be either "v5" or "v4"', [
+      'META_EMBEDDED_SIGNUP_VERSION',
+    ]);
+  }
+  const metaEmbeddedSignupVersion: MetaEmbeddedSignupVersion =
+    rawSignupVersion === 'v4' ? 'v4' : 'v5';
 
   return {
     ...base,
@@ -226,6 +251,9 @@ export function getMetaOAuthConfig(env: EnvSource = process.env): MetaOAuthConfi
     metaGraphApiVersion: vars.META_GRAPH_API_VERSION,
     oauthStateSecret: vars.OAUTH_STATE_SECRET,
     ...(metaOAuthConfigId ? { metaOAuthConfigId } : {}),
+    ...(metaCoexistenceConfigId ? { metaCoexistenceConfigId } : {}),
+    metaEmbeddedSignupMode,
+    metaEmbeddedSignupVersion,
     databaseUrl,
     tokenEncryptionKey,
   };

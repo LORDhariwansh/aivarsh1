@@ -9,9 +9,12 @@ import { getPostgresPool, pingPostgresPool, type PgQueryable } from './db/pool.j
 
 export type TenantStatus = 'active' | 'suspended' | 'pending';
 export type IntegrationStatus = 'pending_waba_binding' | 'active' | 'revoked' | 'error';
+export type EmbeddedSignupRequestedMode = 'coexistence' | 'standard';
+export type EmbeddedSignupVersion = 'v5' | 'v4';
 export type CoexistenceStatus =
   | 'not_applicable'
   | 'pending_verification'
+  | 'active'
   | 'connected'
   | 'offboarded'
   | 'disconnected'
@@ -82,6 +85,17 @@ export class IntegrationOwnershipConflictError extends Error {
   }
 }
 
+export class IntegrationCoexistenceProtectionError extends Error {
+  public readonly code = 'COEXISTENCE_OVERWRITE_BLOCKED';
+
+  constructor(
+    message = 'This workspace already has a verified WhatsApp Business App Coexistence connection. Standard Cloud API onboarding cannot overwrite an active Coexistence integration; disconnect explicitly first.'
+  ) {
+    super(message);
+    this.name = 'IntegrationCoexistenceProtectionError';
+  }
+}
+
 export type OnboardingMethod = 'oauth' | 'embedded_signup' | 'coexistence';
 
 export interface OAuthTokenRecord {
@@ -97,6 +111,9 @@ export interface OAuthTokenRecord {
   displayPhoneNumber?: string;
   webhookSubscribed?: boolean;
   onboardingMethod?: OnboardingMethod;
+  requestedOnboardingMode?: EmbeddedSignupRequestedMode;
+  embeddedSignupVersion?: EmbeddedSignupVersion;
+  protectExistingCoexistence?: boolean;
   receivedAt: string;
   // Sensitive credential passed strictly to encrypted DB persistence
   accessToken: string;
@@ -124,6 +141,8 @@ export interface WhatsAppIntegrationSummary {
   tenantName: string;
   status: IntegrationStatus;
   onboardingMethod: OnboardingMethod;
+  requestedOnboardingMode?: EmbeddedSignupRequestedMode;
+  embeddedSignupVersion?: EmbeddedSignupVersion;
   coexistenceConfirmed: boolean;
   coexistenceStatus: CoexistenceStatus;
   isOnBizApp?: boolean;
@@ -168,6 +187,8 @@ export interface IntegrationSyncContext {
   tenantId: string;
   status: IntegrationStatus;
   onboardingMethod: OnboardingMethod;
+  requestedOnboardingMode?: EmbeddedSignupRequestedMode;
+  embeddedSignupVersion?: EmbeddedSignupVersion;
   coexistenceConfirmed: boolean;
   coexistenceStatus: CoexistenceStatus;
   isOnBizApp?: boolean;
@@ -186,6 +207,8 @@ export interface IntegrationSyncContext {
 
 export interface CoexistenceStateUpdate {
   onboardingMethod?: OnboardingMethod;
+  requestedOnboardingMode?: EmbeddedSignupRequestedMode;
+  embeddedSignupVersion?: EmbeddedSignupVersion;
   coexistenceConfirmed: boolean;
   coexistenceStatus: CoexistenceStatus;
   isOnBizApp?: boolean;
@@ -505,6 +528,33 @@ export class PostgresBackendPersistence implements BackendPersistence {
     const onboardingMethod: OnboardingMethod = record.onboardingMethod ?? 'oauth';
     const webhookSubscribed = record.webhookSubscribed === true;
 
+    if (record.protectExistingCoexistence !== false) {
+      const existingRes = await this.db.query<{
+        status: IntegrationStatus;
+        onboarding_method: OnboardingMethod;
+        coexistence_confirmed: boolean;
+        coexistence_status: CoexistenceStatus;
+      }>(
+        `SELECT status, onboarding_method, coexistence_confirmed, coexistence_status
+         FROM whatsapp_integrations WHERE tenant_id = $1 AND provider = 'meta_whatsapp'
+         LIMIT 1`,
+        [record.tenantId]
+      );
+      const existing = existingRes.rows[0];
+      const existingCoexistenceActive =
+        existing &&
+        existing.status === 'active' &&
+        (existing.coexistence_confirmed === true ||
+          existing.coexistence_status === 'active' ||
+          existing.coexistence_status === 'connected');
+      if (
+        existingCoexistenceActive &&
+        (record.requestedOnboardingMode === 'standard' || onboardingMethod !== 'coexistence')
+      ) {
+        throw new IntegrationCoexistenceProtectionError();
+      }
+    }
+
     const res = await this.db.query<{
       id: string;
       status: IntegrationStatus;
@@ -520,9 +570,10 @@ export class PostgresBackendPersistence implements BackendPersistence {
          tenant_id, provider, waba_id, phone_number_id, display_phone_number,
          business_portfolio_id, business_name, webhook_subscribed, onboarding_method,
          access_token_ciphertext, token_iv, token_auth_tag, token_key_version,
-         token_type, scopes, expires_at, status, updated_at
+         token_type, scopes, expires_at, status,
+         requested_onboarding_mode, embedded_signup_version, updated_at
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::timestamptz, $17, now())
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::timestamptz, $17, $18, $19, now())
        ON CONFLICT (tenant_id, provider) DO UPDATE SET
          waba_id = CASE
            WHEN whatsapp_integrations.status = 'revoked' THEN EXCLUDED.waba_id
@@ -549,6 +600,8 @@ export class PostgresBackendPersistence implements BackendPersistence {
            ELSE (whatsapp_integrations.webhook_subscribed OR EXCLUDED.webhook_subscribed)
          END,
          onboarding_method = EXCLUDED.onboarding_method,
+         requested_onboarding_mode = COALESCE(EXCLUDED.requested_onboarding_mode, whatsapp_integrations.requested_onboarding_mode),
+         embedded_signup_version = COALESCE(EXCLUDED.embedded_signup_version, whatsapp_integrations.embedded_signup_version),
          coexistence_confirmed = CASE
            WHEN whatsapp_integrations.status = 'revoked' THEN false
            ELSE whatsapp_integrations.coexistence_confirmed
@@ -629,6 +682,8 @@ export class PostgresBackendPersistence implements BackendPersistence {
         record.scopes ?? null,
         expiresAtIso,
         status,
+        record.requestedOnboardingMode ?? null,
+        record.embeddedSignupVersion ?? null,
       ]
     );
 
@@ -791,6 +846,8 @@ export class PostgresBackendPersistence implements BackendPersistence {
       tenant_name: string;
       status: IntegrationStatus;
       onboarding_method: OnboardingMethod;
+      requested_onboarding_mode: EmbeddedSignupRequestedMode | null;
+      embedded_signup_version: EmbeddedSignupVersion | null;
       coexistence_confirmed: boolean;
       coexistence_status: CoexistenceStatus;
       is_on_biz_app: boolean | null;
@@ -826,6 +883,8 @@ export class PostgresBackendPersistence implements BackendPersistence {
          t.name AS tenant_name,
          wi.status,
          wi.onboarding_method,
+         wi.requested_onboarding_mode,
+         wi.embedded_signup_version,
          wi.coexistence_confirmed,
          wi.coexistence_status,
          wi.is_on_biz_app,
@@ -877,6 +936,8 @@ export class PostgresBackendPersistence implements BackendPersistence {
       tenantName: row.tenant_name,
       status: row.status,
       onboardingMethod: row.onboarding_method ?? 'oauth',
+      requestedOnboardingMode: row.requested_onboarding_mode ?? undefined,
+      embeddedSignupVersion: row.embedded_signup_version ?? undefined,
       coexistenceConfirmed: Boolean(row.coexistence_confirmed),
       coexistenceStatus: row.coexistence_status ?? 'not_applicable',
       isOnBizApp: typeof row.is_on_biz_app === 'boolean' ? row.is_on_biz_app : undefined,
@@ -916,6 +977,8 @@ export class PostgresBackendPersistence implements BackendPersistence {
       tenant_id: string;
       status: IntegrationStatus;
       onboarding_method: OnboardingMethod;
+      requested_onboarding_mode: EmbeddedSignupRequestedMode | null;
+      embedded_signup_version: EmbeddedSignupVersion | null;
       coexistence_confirmed: boolean;
       coexistence_status: CoexistenceStatus;
       is_on_biz_app: boolean | null;
@@ -938,6 +1001,8 @@ export class PostgresBackendPersistence implements BackendPersistence {
          tenant_id,
          status,
          onboarding_method,
+         requested_onboarding_mode,
+         embedded_signup_version,
          coexistence_confirmed,
          coexistence_status,
          is_on_biz_app,
@@ -994,6 +1059,8 @@ export class PostgresBackendPersistence implements BackendPersistence {
       tenantId: row.tenant_id,
       status: row.status,
       onboardingMethod: row.onboarding_method ?? 'oauth',
+      requestedOnboardingMode: row.requested_onboarding_mode ?? undefined,
+      embeddedSignupVersion: row.embedded_signup_version ?? undefined,
       coexistenceConfirmed: Boolean(row.coexistence_confirmed),
       coexistenceStatus: row.coexistence_status ?? 'not_applicable',
       isOnBizApp: typeof row.is_on_biz_app === 'boolean' ? row.is_on_biz_app : undefined,
@@ -1028,6 +1095,8 @@ export class PostgresBackendPersistence implements BackendPersistence {
            display_phone_number = COALESCE($7, display_phone_number),
            business_name = COALESCE($8, business_name),
            sync_deadline_at = COALESCE($9::timestamptz, sync_deadline_at),
+           requested_onboarding_mode = COALESCE($10, requested_onboarding_mode),
+           embedded_signup_version = COALESCE($11, embedded_signup_version),
            updated_at = now()
        WHERE tenant_id = $1 AND provider = 'meta_whatsapp'`,
       [
@@ -1040,6 +1109,8 @@ export class PostgresBackendPersistence implements BackendPersistence {
         update.displayPhoneNumber ?? null,
         update.businessName ?? null,
         update.syncDeadlineAt ?? null,
+        update.requestedOnboardingMode ?? null,
+        update.embeddedSignupVersion ?? null,
       ]
     );
     return this.getIntegrationSummary(tenantId);
@@ -1205,7 +1276,7 @@ export class PostgresBackendPersistence implements BackendPersistence {
       await this.db.query(
         `UPDATE whatsapp_integrations
          SET coexistence_status = CASE
-               WHEN onboarding_method = 'coexistence' OR is_on_biz_app = true THEN 'connected'
+               WHEN onboarding_method = 'coexistence' OR is_on_biz_app = true THEN 'active'
                ELSE coexistence_status
              END,
              coexistence_confirmed = CASE

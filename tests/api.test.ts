@@ -101,6 +101,8 @@ class MockPostgresDb implements PgQueryable {
       business_name: string | null;
       webhook_subscribed: boolean;
       onboarding_method: string;
+      requested_onboarding_mode: string | null;
+      embedded_signup_version: string | null;
       coexistence_confirmed: boolean;
       coexistence_status: string;
       is_on_biz_app: boolean | null;
@@ -280,6 +282,8 @@ class MockPostgresDb implements PgQueryable {
         scopes,
         expiresAt,
         initialStatus,
+        requestedOnboardingMode,
+        embeddedSignupVersion,
       ] = values as [
         string,
         string,
@@ -298,6 +302,8 @@ class MockPostgresDb implements PgQueryable {
         string[] | null,
         string | null,
         string,
+        string | null,
+        string | null,
       ];
 
       const key = `${tenantId}:${provider}`;
@@ -334,6 +340,10 @@ class MockPostgresDb implements PgQueryable {
         business_name: resolvedBusinessName,
         webhook_subscribed: resolvedSub,
         onboarding_method: onboardingMethod,
+        requested_onboarding_mode:
+          requestedOnboardingMode ?? (wasRevoked ? null : prev?.requested_onboarding_mode ?? null),
+        embedded_signup_version:
+          embeddedSignupVersion ?? (wasRevoked ? null : prev?.embedded_signup_version ?? null),
         coexistence_confirmed: wasRevoked ? false : (prev?.coexistence_confirmed ?? false),
         coexistence_status: wasRevoked ? 'not_applicable' : (prev?.coexistence_status ?? 'not_applicable'),
         is_on_biz_app: wasRevoked ? null : (prev?.is_on_biz_app ?? null),
@@ -395,6 +405,8 @@ class MockPostgresDb implements PgQueryable {
             tenant_name: t.name,
             status: wi.status,
             onboarding_method: wi.onboarding_method,
+            requested_onboarding_mode: wi.requested_onboarding_mode,
+            embedded_signup_version: wi.embedded_signup_version,
             coexistence_confirmed: wi.coexistence_confirmed,
             coexistence_status: wi.coexistence_status,
             is_on_biz_app: wi.is_on_biz_app,
@@ -443,6 +455,8 @@ class MockPostgresDb implements PgQueryable {
             tenant_id: wi.tenant_id,
             status: wi.status,
             onboarding_method: wi.onboarding_method,
+            requested_onboarding_mode: wi.requested_onboarding_mode,
+            embedded_signup_version: wi.embedded_signup_version,
             coexistence_confirmed: wi.coexistence_confirmed,
             coexistence_status: wi.coexistence_status,
             is_on_biz_app: wi.is_on_biz_app,
@@ -497,12 +511,16 @@ class MockPostgresDb implements PgQueryable {
         displayPhoneNumber,
         businessName,
         syncDeadlineAt,
+        requestedOnboardingMode,
+        embeddedSignupVersion,
       ] = values as [
         string,
         string | null,
         boolean,
         string,
         boolean | null,
+        string | null,
+        string | null,
         string | null,
         string | null,
         string | null,
@@ -518,6 +536,8 @@ class MockPostgresDb implements PgQueryable {
         if (displayPhoneNumber) wi.display_phone_number = displayPhoneNumber;
         if (businessName) wi.business_name = businessName;
         if (syncDeadlineAt) wi.sync_deadline_at = syncDeadlineAt;
+        if (requestedOnboardingMode) wi.requested_onboarding_mode = requestedOnboardingMode;
+        if (embeddedSignupVersion) wi.embedded_signup_version = embeddedSignupVersion;
         wi.updated_at = Date.now();
       }
       return { rows: [], rowCount: wi ? 1 : 0 };
@@ -694,7 +714,7 @@ class MockPostgresDb implements PgQueryable {
       for (const wi of this.integrations.values()) {
         if ((byPhone ? wi.phone_number_id : wi.waba_id) === target) {
           if (wi.onboarding_method === 'coexistence' || wi.is_on_biz_app === true) {
-            wi.coexistence_status = 'connected';
+            wi.coexistence_status = 'active';
           }
           if (wi.is_on_biz_app === true) {
             wi.coexistence_confirmed = true;
@@ -2644,7 +2664,7 @@ test('WhatsApp Coexistence end-to-end: v5 FINISH_WHATSAPP_BUSINESS_APP_ONBOARDIN
   assert.equal(completeJson.coexistenceConfirmed, true);
   assert.equal(completeJson.integration.onboardingMethod, 'coexistence');
   assert.equal(completeJson.integration.coexistenceConfirmed, true);
-  assert.equal(completeJson.integration.coexistenceStatus, 'connected');
+  assert.equal(completeJson.integration.coexistenceStatus, 'active');
   assert.equal(completeJson.integration.isOnBizApp, true);
   assert.equal(completeJson.integration.platformType, 'CLOUD_API');
   assert.equal(completeJson.integration.contactsSyncStatus, 'requested');
@@ -3094,7 +3114,7 @@ test('WhatsApp Coexistence end-to-end: v5 FINISH_WHATSAPP_BUSINESS_APP_ONBOARDIN
     )
   );
   assert.equal(reconnectRes.result.status, 200);
-  assert.equal(fakeDb.integrations.get('clinic_coex:meta_whatsapp')?.coexistence_status, 'connected');
+  assert.equal(fakeDb.integrations.get('clinic_coex:meta_whatsapp')?.coexistence_status, 'active');
   assert.equal(fakeDb.integrations.get('clinic_coex:meta_whatsapp')?.coexistence_confirmed, true);
 
   const deleteRes = await captureConsoleOutput(() =>
@@ -3218,7 +3238,7 @@ test('Coexistence status verification never fakes Coexistence when Meta reports 
   };
   assert.equal(json.coexistenceConfirmed, false);
   assert.equal(json.integration.coexistenceConfirmed, false);
-  assert.equal(json.integration.coexistenceStatus, 'unconfirmed');
+  assert.equal(json.integration.coexistenceStatus, 'not_applicable');
   assert.equal(json.integration.onboardingMethod, 'embedded_signup');
   assert.equal(json.integration.isOnBizApp, false);
   assert.equal(json.integration.platformType, 'CLOUD_API');
@@ -3263,4 +3283,385 @@ test('Coexistence status verification never fakes Coexistence when Meta reports 
     fakeDb.integrations.get('clinic_cloud_only:meta_whatsapp')?.coexistence_status,
     'disconnected'
   );
+});
+
+test('Coexistence strategy safeguards: FINISH not misclassified, NOT_APPLICABLE, timeouts, config validation, and overwrite protection', async () => {
+  const fakeDb = new MockPostgresDb();
+  const persistence = new PostgresBackendPersistence(fakeDb, TEST_ENCRYPTION_KEY_HEX);
+  const envStrategy: EnvSource = {
+    ...TEST_ENV,
+    META_APP_ID: '1101283142266396',
+    META_OAUTH_CONFIG_ID: '1827275585242119',
+    META_COEXISTENCE_CONFIG_ID: '1827275585242119',
+    META_EMBEDDED_SIGNUP_MODE: 'coexistence',
+    META_EMBEDDED_SIGNUP_VERSION: 'v4',
+    META_GRAPH_API_VERSION: 'v26.0',
+  };
+
+  // 1. Configurable strategy exposed cleanly via GET /embedded-signup
+  const initRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_strat', {
+        method: 'GET',
+        headers: { Origin: 'https://www.aivarsh.in' },
+      }),
+      { env: envStrategy, persistence }
+    )
+  );
+  assert.equal(initRes.result.status, 200);
+  const initJson = (await initRes.result.json()) as {
+    embeddedSignup: {
+      configId: string;
+      standardConfigId: string;
+      coexistenceConfigId: string;
+      defaultMode: string;
+      defaultVersion: string;
+      stateToken: string;
+      customerSessionToken: string;
+    };
+  };
+  assert.equal(initJson.embeddedSignup.configId, '1827275585242119');
+  assert.equal(initJson.embeddedSignup.defaultMode, 'coexistence');
+  assert.equal(initJson.embeddedSignup.defaultVersion, 'v4');
+
+  // 2. Test 13: Unsupported configId, sdkVersion, or requestedMode rejected with 400
+  const badConfigRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': initJson.embeddedSignup.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_strat',
+          code: 'AQD_BAD_CONFIG',
+          state: initJson.embeddedSignup.stateToken,
+          configId: '999999999999999',
+        }),
+      }),
+      { env: envStrategy, persistence }
+    )
+  );
+  assert.equal(badConfigRes.result.status, 400);
+  const badConfigJson = (await badConfigRes.result.json()) as { error: { code: string } };
+  assert.equal(badConfigJson.error.code, 'UNSUPPORTED_EMBEDDED_SIGNUP_CONFIG');
+
+  // 3. Test 13b: Invalid META_EMBEDDED_SIGNUP_MODE returns SERVER_CONFIG_ERROR safely
+  const badEnvRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_strat', {
+        method: 'GET',
+        headers: { Origin: 'https://www.aivarsh.in' },
+      }),
+      { env: { ...envStrategy, META_EMBEDDED_SIGNUP_MODE: 'unsupported_mode' }, persistence }
+    )
+  );
+  assert.equal(badEnvRes.result.status, 500);
+
+  // 4. Test 3 & Test 6: FINISH event with platform_type=NOT_APPLICABLE when coexistence requested
+  // Re-fetch fresh state for clean test flow
+  const init2 = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_strat', {
+        method: 'GET',
+        headers: { Origin: 'https://www.aivarsh.in' },
+      }),
+      { env: envStrategy, persistence }
+    )
+  );
+  const init2Json = (await init2.result.json()) as {
+    embeddedSignup: { stateToken: string; customerSessionToken: string };
+  };
+
+  let registerAttempted = false;
+  let phoneStatusBehavior: 'not_applicable' | 'timeout' | 'active_coexistence' = 'not_applicable';
+
+  const strategyFetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    if (url.endsWith('/register')) {
+      registerAttempted = true;
+    }
+    if (url.endsWith('/oauth/access_token') && method === 'POST') {
+      return new Response(JSON.stringify({ access_token: 'EAAG_STRAT_TOKEN', token_type: 'bearer' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/1664503172084965?') || url.includes('/1664503172084999?')) {
+      return new Response(
+        JSON.stringify({
+          id: url.includes('4999') ? '1664503172084999' : '1664503172084965',
+          name: 'Strat Clinic',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/1664503172084965/phone_numbers')) {
+      return new Response(
+        JSON.stringify({
+          data: [{ id: '1414161288455317', display_phone_number: '+91 88398 75536', verified_name: 'Strat Clinic' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/1664503172084999/phone_numbers')) {
+      return new Response(
+        JSON.stringify({
+          data: [{ id: '1414161288455999', display_phone_number: '+91 88398 75999', verified_name: 'Timeout Clinic' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (
+      (url.endsWith('/1664503172084965/subscribed_apps') ||
+        url.endsWith('/1664503172084999/subscribed_apps')) &&
+      method === 'POST'
+    ) {
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    if (url.includes('/1414161288455317?fields=id') || url.includes('/1414161288455999?fields=id')) {
+      if (phoneStatusBehavior === 'timeout') {
+        const timeoutErr = new Error('The operation was aborted due to timeout');
+        timeoutErr.name = 'TimeoutError';
+        throw timeoutErr;
+      }
+      if (phoneStatusBehavior === 'not_applicable') {
+        return new Response(
+          JSON.stringify({
+            id: '1414161288455317',
+            status: 'CONNECTED',
+            is_on_biz_app: false,
+            platform_type: 'NOT_APPLICABLE',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          id: '1414161288455317',
+          status: 'CONNECTED',
+          is_on_biz_app: true,
+          platform_type: 'CLOUD_API',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/1414161288455317/smb_app_data') && method === 'POST') {
+      return new Response(JSON.stringify({ request_id: 'req_strat_contacts' }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const finishNotCoexRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': init2Json.embeddedSignup.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_strat',
+          code: 'AQD_FINISH_GENERIC',
+          state: init2Json.embeddedSignup.stateToken,
+          configId: '1827275585242119',
+          requestedMode: 'coexistence',
+          sdkVersion: 'v4',
+          wabaId: '1664503172084965',
+          phoneNumberId: '1414161288455317',
+          onboardingEvent: 'FINISH',
+        }),
+      }),
+      { env: envStrategy, persistence, fetchImpl: strategyFetch }
+    )
+  );
+  assert.equal(finishNotCoexRes.result.status, 200);
+  const finishNotCoexJson = (await finishNotCoexRes.result.json()) as {
+    coexistenceConfirmed: boolean;
+    coexistenceStatus: string;
+    coexistenceOffered: boolean;
+    coexistenceUnavailableReason?: string;
+    nextStateToken: string;
+    customerSessionToken: string;
+    integration: { onboardingMethod: string; requestedOnboardingMode: string; embeddedSignupVersion: string };
+  };
+  assert.equal(registerAttempted, false);
+  assert.equal(finishNotCoexJson.coexistenceConfirmed, false);
+  assert.equal(finishNotCoexJson.coexistenceStatus, 'not_applicable');
+  assert.equal(finishNotCoexJson.coexistenceOffered, false);
+  assert.ok(finishNotCoexJson.coexistenceUnavailableReason?.includes('NOT_APPLICABLE'));
+  assert.equal(finishNotCoexJson.integration.onboardingMethod, 'embedded_signup');
+  assert.equal(finishNotCoexJson.integration.requestedOnboardingMode, 'coexistence');
+  assert.equal(finishNotCoexJson.integration.embeddedSignupVersion, 'v4');
+
+  // 5. Test 7: Graph API timeout during PATCH verify_status returns 504 and sets pending_verification
+  phoneStatusBehavior = 'timeout';
+  const verifyTimeoutRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'PATCH',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': finishNotCoexJson.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_strat',
+          action: 'verify_status',
+        }),
+      }),
+      { env: envStrategy, persistence, fetchImpl: strategyFetch }
+    )
+  );
+  assert.equal(verifyTimeoutRes.result.status, 504);
+  const timeoutJson = (await verifyTimeoutRes.result.json()) as { error: { code: string } };
+  assert.equal(timeoutJson.error.code, 'META_VERIFICATION_TIMEOUT');
+  assert.equal(
+    fakeDb.integrations.get('clinic_strat:meta_whatsapp')?.coexistence_status,
+    'pending_verification'
+  );
+
+  // 6. Test 7b: Graph API timeout during POST sets coexistence_status=pending_verification cleanly
+  const initTimeoutPost = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_timeout_post', {
+        method: 'GET',
+        headers: { Origin: 'https://www.aivarsh.in' },
+      }),
+      { env: envStrategy, persistence }
+    )
+  );
+  const initTimeoutJson = (await initTimeoutPost.result.json()) as {
+    embeddedSignup: { stateToken: string; customerSessionToken: string };
+  };
+  const postTimeoutRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': initTimeoutJson.embeddedSignup.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_timeout_post',
+          code: 'AQD_TIMEOUT_POST',
+          state: initTimeoutJson.embeddedSignup.stateToken,
+          requestedMode: 'coexistence',
+          sdkVersion: 'v4',
+          wabaId: '1664503172084999',
+          phoneNumberId: '1414161288455999',
+          onboardingEvent: 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING',
+        }),
+      }),
+      {
+        env: envStrategy,
+        persistence,
+        fetchImpl: strategyFetch,
+      }
+    )
+  );
+  assert.equal(postTimeoutRes.result.status, 200);
+  const postTimeoutBody = (await postTimeoutRes.result.json()) as {
+    coexistenceConfirmed: boolean;
+    coexistenceStatus: string;
+    verificationTimedOut: boolean;
+  };
+  assert.equal(postTimeoutBody.coexistenceConfirmed, false);
+  assert.equal(postTimeoutBody.coexistenceStatus, 'pending_verification');
+  assert.equal(postTimeoutBody.verificationTimedOut, true);
+
+  // 6b. Spoofed phone_number_id not belonging to authorized WABA is rejected (400 PHONE_NUMBER_NOT_IN_WABA)
+  const badPhoneWabaInit = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup?tenantId=clinic_phone_mismatch', {
+        method: 'GET',
+        headers: { Origin: 'https://www.aivarsh.in' },
+      }),
+      { env: envStrategy, persistence }
+    )
+  );
+  const badPhoneWabaInitJson = (await badPhoneWabaInit.result.json()) as {
+    embeddedSignup: { stateToken: string; customerSessionToken: string };
+  };
+  const badPhoneRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': badPhoneWabaInitJson.embeddedSignup.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_phone_mismatch',
+          code: 'AQD_PHONE_MISMATCH',
+          state: badPhoneWabaInitJson.embeddedSignup.stateToken,
+          wabaId: '1664503172084965',
+          phoneNumberId: '999888777666555',
+          onboardingEvent: 'FINISH',
+        }),
+      }),
+      { env: envStrategy, persistence, fetchImpl: strategyFetch }
+    )
+  );
+  assert.equal(badPhoneRes.result.status, 400);
+  const badPhoneJson = (await badPhoneRes.result.json()) as { error: { code: string } };
+  assert.equal(badPhoneJson.error.code, 'PHONE_NUMBER_NOT_IN_WABA');
+
+  // 7. Upgrade clinic_strat to active Coexistence, then verify Test 14: Standard Cloud API CANNOT overwrite it
+  phoneStatusBehavior = 'active_coexistence';
+  const verifyActiveRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'PATCH',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': finishNotCoexJson.customerSessionToken,
+        },
+        body: JSON.stringify({ tenantId: 'clinic_strat', action: 'verify_status' }),
+      }),
+      { env: envStrategy, persistence, fetchImpl: strategyFetch }
+    )
+  );
+  assert.equal(verifyActiveRes.result.status, 200);
+  assert.equal(fakeDb.integrations.get('clinic_strat:meta_whatsapp')?.coexistence_status, 'active');
+  assert.equal(fakeDb.integrations.get('clinic_strat:meta_whatsapp')?.coexistence_confirmed, true);
+
+  // Attempt Standard Cloud API overwrite on verified active Coexistence workspace
+  const overwriteRes = await captureConsoleOutput(() =>
+    handleEmbeddedSignup(
+      new Request('https://api.aivarsh.in/api/v1/whatsapp-ai/embedded-signup', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://www.aivarsh.in',
+          'Content-Type': 'application/json',
+          'X-Tenant-Session': finishNotCoexJson.customerSessionToken,
+        },
+        body: JSON.stringify({
+          tenantId: 'clinic_strat',
+          code: 'AQD_OVERWRITE_STANDARD',
+          state: finishNotCoexJson.nextStateToken,
+          requestedMode: 'standard',
+          sdkVersion: 'v5',
+          wabaId: '1664503172084965',
+          phoneNumberId: '1414161288455317',
+          onboardingEvent: 'FINISH',
+        }),
+      }),
+      { env: envStrategy, persistence, fetchImpl: strategyFetch }
+    )
+  );
+  assert.equal(overwriteRes.result.status, 409);
+  const overwriteJson = (await overwriteRes.result.json()) as { error: { code: string } };
+  assert.equal(overwriteJson.error.code, 'COEXISTENCE_OVERWRITE_BLOCKED');
+  // Verified active Coexistence state remains intact
+  assert.equal(fakeDb.integrations.get('clinic_strat:meta_whatsapp')?.coexistence_status, 'active');
+  assert.equal(fakeDb.integrations.get('clinic_strat:meta_whatsapp')?.coexistence_confirmed, true);
+  assert.equal(registerAttempted, false);
 });

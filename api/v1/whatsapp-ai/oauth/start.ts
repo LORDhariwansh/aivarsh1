@@ -147,7 +147,10 @@ export async function handleOAuthStart(
     redirectUri: oauthConfig.metaRedirectUri,
     graphApiVersion: oauthConfig.metaGraphApiVersion,
     state: stateToken,
-    configId: oauthConfig.metaOAuthConfigId,
+    configId:
+      oauthConfig.metaEmbeddedSignupMode === 'coexistence'
+        ? oauthConfig.metaCoexistenceConfigId ?? oauthConfig.metaOAuthConfigId
+        : oauthConfig.metaOAuthConfigId,
   });
 
   const isHttps = url.protocol === 'https:' || oauthConfig.isProduction;
